@@ -5,13 +5,17 @@
 #ifndef CCSF_APPS_ARGUMENTS_HPP
 #define CCSF_APPS_ARGUMENTS_HPP
 
+#include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <system_error>
+#include <utility>
 #include <vector>
 
 namespace ccsf::app {
@@ -38,13 +42,60 @@ struct Arguments {
     return fallback;
   }
 
-  [[nodiscard]] std::uint64_t number(const std::string& name, std::uint64_t fallback) const {
-    const std::string text = value(name, std::string());
-    if (text.empty()) {
+  /// Reads a decimal number. Text that is not one, or one above "maximum", is
+  /// recorded in problem() and must keep the program from starting.
+  [[nodiscard]] std::uint64_t number(
+      const std::string& name, std::uint64_t fallback,
+      std::uint64_t maximum = std::numeric_limits<std::uint64_t>::max()) const {
+    if (!has(name)) {
       return fallback;
     }
-    return std::strtoull(text.c_str(), nullptr, 10);
+    const std::string text = value(name, std::string());
+    std::uint64_t parsed = 0;
+    const char* last = text.data() + text.size();
+    const auto converted = std::from_chars(text.data(), last, parsed, 10);
+    if (converted.ec != std::errc{} || converted.ptr != last || parsed > maximum) {
+      record(name + " needs a number of at most " + std::to_string(maximum) + ", not '" + text +
+             "'");
+      return fallback;
+    }
+    return parsed;
   }
+
+  /// Refuses every argument that is neither one of the named flags nor one of
+  /// the named options followed by its value.
+  void allow(const std::vector<std::string>& options, const std::vector<std::string>& flags) const {
+    const auto names = [](const std::vector<std::string>& list, const std::string& item) {
+      return std::find(list.begin(), list.end(), item) != list.end();
+    };
+    for (std::size_t index = 0; index < items.size(); ++index) {
+      if (names(flags, items[index])) {
+        continue;
+      }
+      if (!names(options, items[index])) {
+        record("unknown argument '" + items[index] + "'");
+        return;
+      }
+      if (++index == items.size()) {
+        record(items[index - 1U] + " needs a value");
+        return;
+      }
+    }
+  }
+
+  /// What is wrong with the arguments, or nothing.
+  [[nodiscard]] const std::string& problem() const { return problem_; }
+
+ private:
+  void record(std::string text) const {
+    if (problem_.empty()) {
+      problem_ = std::move(text);
+    }
+  }
+
+  mutable std::string problem_;
+
+ public:
 
   [[nodiscard]] std::vector<std::string> repeated(const std::string& name) const {
     std::vector<std::string> values;

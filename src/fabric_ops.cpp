@@ -60,9 +60,9 @@ PlacementCandidate build_candidate(const detail::ControlPlane& plane, const Fabr
         cost_policy.price_bytes(cost_policy.compute_micro_per_mib, state.logical_size);
   }
   if (candidate.capacity.inbound_bytes_per_tick > 0U && candidate.transfer_bytes.known()) {
-    candidate.predicted_transfer_ticks =
-        (candidate.transfer_bytes.bytes + candidate.capacity.inbound_bytes_per_tick - 1U) /
-        candidate.capacity.inbound_bytes_per_tick;
+    const std::uint64_t bytes = candidate.transfer_bytes.bytes;
+    const std::uint64_t rate = candidate.capacity.inbound_bytes_per_tick;
+    candidate.predicted_transfer_ticks = bytes / rate + (bytes % rate == 0U ? 0U : 1U);
   }
   candidate.source_cluster_healthy = source != nullptr &&
                                      source->availability == ReplicaAvailabilityState::PRESENT;
@@ -78,10 +78,18 @@ PlacementCandidate build_candidate(const detail::ControlPlane& plane, const Fabr
       }
     }
   }
+  // What transfers in flight have reserved is not free, although the cluster
+  // cannot report it as used yet.
   for (const auto& entry : plane.operations) {
-    if (!entry.second.is_terminal() &&
-        entry.second.destination_cluster == cluster.cluster_id) {
-      ++candidate.in_flight_operations;
+    const OperationRecord& operation = entry.second;
+    if (operation.destination_cluster != cluster.cluster_id ||
+        !holds_reservation(operation, plane.logical_time)) {
+      continue;
+    }
+    ++candidate.in_flight_operations;
+    if (operation.transfer_bytes.known()) {
+      candidate.capacity.used_logical_bytes +=
+          std::min(operation.transfer_bytes.bytes, candidate.capacity.free_logical_bytes());
     }
   }
   return candidate;
@@ -125,6 +133,34 @@ PlacementEvaluation plan_into(const detail::ControlPlane& plane, const FabricCon
     request.candidates.push_back(build_candidate(plane, config, cluster, state, source));
   }
   return evaluate_placement(request, &state);
+}
+
+/// The replication policy an operation was authorized under, or none when that
+/// generation is no longer in force.
+const ReplicationPolicyRecord* authorized_replication_policy(
+    const detail::ControlPlane& plane, const FabricConfig& config, ReplicationPolicyId policy_id,
+    ReplicationPolicyGeneration generation) {
+  const auto published = plane.replication_policies.find(policy_id);
+  if (published != plane.replication_policies.end() &&
+      published->second.generation == generation) {
+    return &published->second;
+  }
+  const ReplicationPolicyRecord& configured = config.default_replication_policy;
+  return configured.replication_policy_id == policy_id && configured.generation == generation
+             ? &configured
+             : nullptr;
+}
+
+bool placement_policy_is_unchanged(const detail::ControlPlane& plane, const FabricConfig& config,
+                                   PlacementPolicyId policy_id,
+                                   PlacementPolicyGeneration generation) {
+  const auto published = plane.placement_policies.find(policy_id);
+  if (published != plane.placement_policies.end() &&
+      published->second.generation == generation) {
+    return true;
+  }
+  const PlacementPolicyRecord& configured = config.default_placement_policy;
+  return configured.placement_policy_id == policy_id && configured.generation == generation;
 }
 
 }  // namespace
@@ -178,6 +214,13 @@ Status authorize_transaction(const MutationInputs& inputs, StateId state_id,
     return make_error(ErrorCode::NO_AUTHORITATIVE_REPLICA,
                       "no replica currently holds authority as a replication source for this "
                       "state generation");
+  }
+  if (destructive_move && source_cluster.valid() &&
+      source->location.cluster_id != source_cluster) {
+    return make_error(ErrorCode::SOURCE_INELIGIBLE,
+                      "cluster " + source_cluster.str() +
+                          " holds no replica that can be the source, and a move that retires "
+                          "its source is not redirected to another cluster");
   }
   if (policy->source_rules.require_healthy_source) {
     const ClusterRecord* source_cluster_record =
@@ -240,6 +283,8 @@ Status authorize_transaction(const MutationInputs& inputs, StateId state_id,
     return make_error(ErrorCode::DESTINATION_INELIGIBLE,
                       "the chosen destination cluster holds no live authority");
   }
+
+  CCSF_TRY(require_member_room(inputs.plane, state_id, generation));
 
   std::uint64_t next = inputs.plane.next_id;
   OperationRecord operation;
@@ -615,6 +660,14 @@ Result<OperationRecord> Fabric::commit_operation(const OperationCommit& commit) 
           return make_error(ErrorCode::COMMIT_CONFLICT,
                             "the operation is already terminal under a different outcome");
         }
+        if (!commit.commit_id.valid()) {
+          return make_error(ErrorCode::INVALID_ARGUMENT, "a commit identity is required");
+        }
+        if (!holds_reservation(*existing, inputs.mutation.tick)) {
+          return make_error(ErrorCode::STALE_OPERATION_GENERATION,
+                            "the reservation of this operation expired at tick " +
+                                std::to_string(existing->reservation_expires_at));
+        }
         if (commit.retire_source && !existing->destructive_move) {
           return make_error(ErrorCode::POLICY_VIOLATION,
                             "this operation was not authorized for destructive move semantics");
@@ -666,12 +719,25 @@ Result<OperationRecord> Fabric::commit_operation(const OperationCommit& commit) 
                             "the destination cluster incarnation is no longer live");
         }
 
-        const ReplicationPolicyRecord* commit_policy = resolve_replication_policy(
-            inputs.plane, inputs.config, existing->replication_policy_id);
-        const std::uint32_t commit_maximum =
-            commit_policy != nullptr ? commit_policy->retention.maximum_replicas_per_state : 8U;
-        const std::uint32_t live_authoritative =
+        const ReplicationPolicyRecord* commit_policy = authorized_replication_policy(
+            inputs.plane, inputs.config, existing->replication_policy_id,
+            existing->replication_policy_generation);
+        if (commit_policy == nullptr ||
+            !placement_policy_is_unchanged(inputs.plane, inputs.config,
+                                           existing->placement_policy_id,
+                                           existing->placement_policy_generation)) {
+          return make_error(ErrorCode::STALE_EVIDENCE,
+                            "the policy this operation was authorized under has been replaced");
+        }
+        const std::uint32_t commit_maximum = maximum_authoritative_replicas(commit_policy, *set);
+        std::uint32_t live_authoritative =
             detail::rebuild_replica_set(inputs.plane, *set).authoritative_count;
+        if (const ReplicaRecord* leaving = find_replica(inputs.plane, existing->source_replica);
+            commit.retire_source && leaving != nullptr && live_authoritative > 0U &&
+            replica_counts_toward_replication_factor(*leaving)) {
+          // The source leaves in the same transaction in which the destination joins.
+          --live_authoritative;
+        }
         if (live_authoritative >= commit_maximum) {
           return make_error(ErrorCode::OVER_REPLICATED,
                             "the replica set already holds the maximum permitted authoritative "
@@ -800,7 +866,7 @@ Result<OperationRecord> Fabric::cancel_operation(const OperationCancellation& ca
         operation.state = OperationState::CANCELLED;
         operation.last_epoch = inputs.plane.coordinator_epoch;
         operation.updated_at = inputs.mutation.tick;
-        operation.reason = cancellation.reason;
+        operation.reason = bounded_text(cancellation.reason);
         operation.destination_committed = false;
         if (operation.journal.size() < kMaxOperationJournalEntries) {
           operation.journal.push_back(std::string("cancelled: ") +
@@ -869,6 +935,11 @@ Result<OwnershipRecord> Fabric::transfer_ownership(const OwnershipTransferReques
             find_state(inputs.plane, request.state_id, request.state_generation);
         if (state == nullptr) {
           return make_error(ErrorCode::UNKNOWN_STATE, "the state generation is not registered");
+        }
+        if (state->lifecycle == StateGenerationLifecycle::HISTORICAL ||
+            state->lifecycle == StateGenerationLifecycle::SUPERSEDED) {
+          return make_error(ErrorCode::STALE_STATE_GENERATION,
+                            "a superseded state generation has no ownership to hand over");
         }
         if (!requires_single_authoritative_owner(state->consistency)) {
           return make_error(ErrorCode::NOT_SUPPORTED,
@@ -964,6 +1035,7 @@ Result<OwnershipRecord> Fabric::transfer_ownership(const OwnershipTransferReques
           return make_error(ErrorCode::STALE_CLUSTER_INCARNATION,
                             "the new owner cluster incarnation is not live");
         }
+        CCSF_TRY(require_direct_commit(inputs.plane, *new_owner));
         if (!request.handoff_commit.valid()) {
           return make_error(ErrorCode::INVALID_ARGUMENT, "a handoff commit identity is required");
         }
@@ -981,7 +1053,9 @@ Result<OwnershipRecord> Fabric::transfer_ownership(const OwnershipTransferReques
         ++counters.ownership_transfers;
 
         const ReplicaRecord* old_owner = find_replica(inputs.plane, ownership->owner_replica);
+        // An owner that was fenced in the meantime stays fenced.
         if (old_owner != nullptr && !old_owner->is_terminal() &&
+            old_owner->authority == ReplicaAuthorityState::AUTHORITATIVE_OWNER &&
             old_owner->replica_id != new_owner->replica_id) {
           ReplicaRecord fenced = *old_owner;
           fenced.authority = ReplicaAuthorityState::AUTHORITATIVE_FOR_REUSE;

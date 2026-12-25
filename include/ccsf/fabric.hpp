@@ -72,6 +72,11 @@ struct FabricConfig {
   /// Default policies used when a caller does not supply one.
   PlacementPolicyRecord default_placement_policy;
   ReplicationPolicyRecord default_replication_policy;
+
+  /// Opens an existing durable control plane for inspection only: nothing is
+  /// written, the epoch does not advance, no recovery takes place and every
+  /// mutation is refused. The coordinator identity may be left unset.
+  bool read_only{false};
 };
 
 /// Summary of the current runtime.

@@ -9,6 +9,11 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# A shared library is found next to the programs that use it.
+if(WIN32 AND BUILD_SHARED_LIBS AND NOT CMAKE_RUNTIME_OUTPUT_DIRECTORY)
+  set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/bin)
+endif()
+
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
@@ -97,7 +102,7 @@ target_include_directories(cross_cluster_state_fabric
 target_compile_definitions(cross_cluster_state_fabric PRIVATE CCSF_BUILDING_LIBRARY=1)
 
 find_package(Threads REQUIRED)
-target_link_libraries(cross_cluster_state_fabric PRIVATE Threads::Threads)
+target_link_libraries(cross_cluster_state_fabric PUBLIC Threads::Threads)
 if(WIN32)
   target_link_libraries(cross_cluster_state_fabric PRIVATE ws2_32)
 endif()
@@ -106,8 +111,7 @@ set_target_properties(cross_cluster_state_fabric PROPERTIES
   OUTPUT_NAME "cross_cluster_state_fabric"
   VERSION ${PROJECT_VERSION}
   SOVERSION ${PROJECT_VERSION_MAJOR}
-  CXX_VISIBILITY_PRESET hidden
-  VISIBILITY_INLINES_HIDDEN ON
+  WINDOWS_EXPORT_ALL_SYMBOLS ON
   POSITION_INDEPENDENT_CODE ON)
 
 ccsf_apply_warnings(cross_cluster_state_fabric)

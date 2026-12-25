@@ -13,9 +13,14 @@ int main(int argc, char** argv) {
   using namespace ccsf;
   const app::Arguments arguments = app::parse(argc, argv);
 
+  arguments.allow({"--bind", "--port", "--coordinator-id", "--home-cluster", "--persistence",
+                   "--placement-policy-id", "--replication-factor", "--replication-policy-id",
+                   "--log"},
+                  {"--in-memory", "--ephemeral"});
+
   CoordinatorConfig config;
   config.bind_address = arguments.value("--bind", "127.0.0.1");
-  config.port = static_cast<std::uint16_t>(arguments.number("--port", 0));
+  config.port = static_cast<std::uint16_t>(arguments.number("--port", 0, 65535));
   config.coordinator_id = CoordinatorId::from_value(arguments.number("--coordinator-id", 1));
   config.home_cluster = ClusterId::from_value(arguments.number("--home-cluster", 0));
   config.persistence_directory = arguments.value("--persistence", std::string());
@@ -37,13 +42,19 @@ int main(int argc, char** argv) {
   config.placement_policy.weights.available_bandwidth = 1;
 
   const std::uint32_t replica_count =
-      static_cast<std::uint32_t>(arguments.number("--replication-factor", 2));
+      static_cast<std::uint32_t>(arguments.number("--replication-factor", 2, 4096));
   config.replication_policy = make_replication_policy(
       ReplicationPolicyId::from_value(arguments.number("--replication-policy-id", 1)),
       ReplicationPolicyGeneration::from_value(1), ReplicationPolicyForm::N_REPLICAS,
       replica_count);
   config.replication_policy.retention.maximum_replicas_per_state = 8;
   config.replication_policy.destination_rules.maximum_in_flight_operations_per_state = 4;
+  if (!arguments.problem().empty()) {
+    std::fprintf(stderr, "invalid arguments: %s\n", arguments.problem().c_str());
+    std::fflush(stderr);
+    return 2;
+  }
+
   app::TraceHandle trace =
       std::make_shared<app::TraceFile>(arguments.value("--log", std::string()));
   config.trace = app::trace_callback(trace);
@@ -62,7 +73,11 @@ int main(int argc, char** argv) {
               status.persistence_enabled ? "enabled" : "disabled");
   std::fflush(stdout);
 
-  const Result<void> served = coordinator.value()->serve();
+  Result<void> served = coordinator.value()->serve();
+  if (served) {
+    // Stopped is only what has been saved.
+    served = coordinator.value()->fabric().shutdown();
+  }
   std::printf("COORDINATOR STOPPED epoch=%s\n",
               coordinator.value()->epoch().str().c_str());
   std::fflush(stdout);

@@ -116,7 +116,7 @@ CCSF_CASE(concurrency, distinct_states_mutate_in_parallel) {
             .requirements;
     ctx.check(world->fabric->register_state(spec).has_value(), "state registered");
     ctx.check(world->fabric->commit_state_generation(state, spec.generation,
-                                                     CommitId::from_value(60000U + index))
+                                                     CommitId::from_value(60000U + static_cast<std::uint64_t>(index)))
                   .has_value(),
               "state committed");
   }

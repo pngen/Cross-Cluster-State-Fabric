@@ -2,6 +2,7 @@
 // Copyright 2026 Summon Software Labs.
 // Licensed under the Apache License, Version 2.0.
 
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -78,24 +79,41 @@ Status Fabric::Impl::persist_and_apply(const FabricMutation& mutation) {
     }
     return Status{};
   }
-
-  std::uint64_t sequence = 0;
+  // Only a holder of commit_mutex_ changes the plane, so it can be read here.
+  Status admitted = plane_.admits(mutation.effects, config_.maximum_records);
+  if (!admitted) {
+    return admitted.error();
+  }
+  const std::uint64_t sequence = plane_.durable_sequence + 1U;
   if (store_ != nullptr) {
-    {
-      std::shared_lock<std::shared_mutex> guard(mutex_);
-      sequence = plane_.durable_sequence + 1U;
+    auto record = detail::PersistenceStore::encode_checked(mutation.effects, sequence,
+                                                           mutation.tick, mutation.epoch);
+    if (!record) {
+      return record.error();
     }
-    Status appended = store_->append(mutation.effects, sequence, mutation.tick, mutation.epoch);
+    Status appended = Status{};
+    if (journal_gap_) {
+      appended = force_checkpoint_locked();
+    }
+    if (appended) {
+      appended = store_->append(ByteSpan(record.value().data(), record.value().size()));
+    }
     if (!appended) {
-      if (config_.require_durable_commits) {
-        return appended.error();
-      }
       std::unique_lock<std::shared_mutex> guard(mutex_);
       plane_.persistence_healthy = false;
       plane_.persistence_detail = appended.error().to_string();
+      if (config_.require_durable_commits) {
+        return appended.error();
+      }
+      journal_gap_ = true;
+    } else {
+      std::unique_lock<std::shared_mutex> guard(mutex_);
+      if (!plane_.persistence_healthy) {
+        plane_.persistence_healthy = true;
+        plane_.persistence_detail.clear();
+      }
     }
   }
-
   std::unique_lock<std::shared_mutex> guard(mutex_);
   for (const detail::Effect& effect : mutation.effects) {
     plane_.apply(effect);
@@ -103,15 +121,16 @@ Status Fabric::Impl::persist_and_apply(const FabricMutation& mutation) {
   if (mutation.tick > plane_.logical_time) {
     plane_.logical_time = mutation.tick;
   }
-  plane_.durable_sequence = store_ != nullptr ? sequence : plane_.durable_sequence + 1U;
+  plane_.durable_sequence = sequence;
   ++plane_.journal_records;
   ++journal_since_checkpoint_;
   guard.unlock();
+
   if (store_ != nullptr && journal_since_checkpoint_ >= config_.journal_records_before_snapshot) {
-    Status checkpointed = force_checkpoint_locked();
-    if (!checkpointed && config_.require_durable_commits) {
-      return checkpointed.error();
-    }
+    // The mutation is applied and, unless the status says otherwise, durable in
+    // the journal. A checkpoint that fails is reported by the status and tried
+    // again; reporting it here would call a mutation refused that took effect.
+    (void)force_checkpoint_locked();
   }
   return Status{};
 }
@@ -132,6 +151,7 @@ Status Fabric::Impl::checkpoint_image(const std::vector<std::byte>& image) {
   plane_.persistence_detail.clear();
   ++plane_.snapshots_written;
   journal_since_checkpoint_ = 0;
+  journal_gap_ = false;
   return Status{};
 }
 
@@ -157,6 +177,20 @@ Status Fabric::Impl::force_checkpoint_locked() {
 }
 
 Result<void> Fabric::Impl::initialize() {
+  if (config_.read_only) {
+    auto inspected = detail::PersistenceStore::inspect(config_.persistence_directory,
+                                                       config_.maximum_records);
+    if (!inspected) {
+      return inspected.error();
+    }
+    plane_ = std::move(inspected.value());
+    recovered_from_durable_ = true;
+    if (config_.coordinator_id.valid() && plane_.coordinator_id != config_.coordinator_id) {
+      return Error(ErrorCode::PERSISTENCE_CORRUPT,
+                   "the durable control plane belongs to a different coordinator identity");
+    }
+    return Status{};
+  }
   if (!config_.persistence_directory.empty()) {
     auto store = detail::PersistenceStore::open(config_.persistence_directory);
     if (!store) {
@@ -307,7 +341,7 @@ FabricStatus Fabric::Impl::status() const {
   result.durable_sequence = plane_.durable_sequence;
   result.journal_records = plane_.journal_records;
   result.replay_generation = plane_.replay_generation;
-  result.persistence_enabled = store_ != nullptr;
+  result.persistence_enabled = store_ != nullptr || config_.read_only;
   result.persistence_healthy = plane_.persistence_healthy;
   result.recovered_from_durable_state = recovered_from_durable_;
   result.journal_tail_discarded = plane_.journal_tail_truncated != 0U;
@@ -354,7 +388,7 @@ Fabric::Fabric(FabricConfig config) : impl_(std::make_unique<Impl>(std::move(con
 Fabric::~Fabric() = default;
 
 Result<std::unique_ptr<Fabric>> Fabric::open(const FabricConfig& config) {
-  if (!config.coordinator_id.valid()) {
+  if (!config.coordinator_id.valid() && !config.read_only) {
     return make_error(ErrorCode::INVALID_ARGUMENT, "a coordinator identity is required");
   }
   std::unique_ptr<Fabric> fabric(new Fabric(config));
@@ -386,8 +420,16 @@ Result<Tick> Fabric::advance_time(Tick delta) {
         if (delta == 0) {
           return make_error(ErrorCode::INVALID_ARGUMENT, "delta must be positive");
         }
-        *out = inputs.mutation.tick + delta - 1U;
-        inputs.mutation.tick = *out;
+        std::uint64_t target = 0;
+        if (!checked_add(inputs.plane.logical_time, delta, &target)) {
+          return make_error(ErrorCode::INVALID_ARGUMENT,
+                            "the logical clock cannot be advanced past its range");
+        }
+        *out = target;
+        inputs.mutation.tick = target;
+        // The clock is durable state as well: a restart must not turn it back.
+        // The record carries the tick; its effect repeats the identity counter.
+        inputs.mutation.effects.push_back(detail::Effect::set_next_id(inputs.plane.next_id));
         return Status{};
       });
 }
@@ -409,15 +451,19 @@ Status Fabric::shutdown() {
   {
     std::unique_lock<std::mutex> commit_guard(impl_->commit_mutex_);
     std::unique_lock<std::shared_mutex> guard(impl_->mutex_);
-    if (impl_->shutting_down_) {
+    impl_->shutting_down_ = true;
+    if (impl_->store_ == nullptr || impl_->saved_at_shutdown_) {
       return Status{};
     }
-    impl_->shutting_down_ = true;
   }
-  if (impl_->store_ != nullptr) {
-    return impl_->force_checkpoint();
+  // Repeating a shutdown whose last checkpoint failed tries the checkpoint
+  // again: it is never reported as done while the state was not saved.
+  Status saved = impl_->force_checkpoint();
+  if (saved) {
+    std::unique_lock<std::shared_mutex> guard(impl_->mutex_);
+    impl_->saved_at_shutdown_ = true;
   }
-  return Status{};
+  return saved;
 }
 
 }  // namespace ccsf

@@ -33,7 +33,10 @@ namespace ccsf::detail {
 
 inline constexpr std::uint32_t kFormatVersion = 1;
 inline constexpr std::size_t kMaxEncodedRecords = 1000000;
-inline constexpr std::size_t kMaxJournalEffectsPerRecord = 64;
+/// One mutation is one record: fencing a cluster or superseding a generation
+/// writes two effects for every replica it touches. The bound is what the
+/// 16-bit count of a record can express.
+inline constexpr std::size_t kMaxJournalEffectsPerRecord = 65535;
 inline constexpr std::size_t kMaxEncodedStringBytes = 4096;
 
 /// Bounds applied when decoding untrusted input, before any allocation.

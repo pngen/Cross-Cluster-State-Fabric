@@ -28,21 +28,6 @@ void write_line(const std::string& text) {
   }
 }
 
-std::vector<std::string> split(const std::string& text, char delimiter) {
-  std::vector<std::string> parts;
-  std::string current;
-  for (char character : text) {
-    if (character == delimiter) {
-      parts.push_back(current);
-      current.clear();
-    } else {
-      current.push_back(character);
-    }
-  }
-  parts.push_back(current);
-  return parts;
-}
-
 }  // namespace
 
 void CaseContext::set_writer(std::function<void(const std::string&)> writer) {

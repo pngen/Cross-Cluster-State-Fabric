@@ -18,6 +18,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -116,8 +117,13 @@ class ClusterAgent {
   Result<void> handle_transfer_intent(const Frame& frame);
   /// Reads frames until the expected acknowledgement arrives. Bounded: an
   /// unexpected flood is a protocol violation, not a reason to block forever.
+  /// Work that arrives in between is kept for the control loop.
   Result<Frame> await_acknowledgement(MessageType expected);
+  /// The next frame for the control loop: kept work first, then the connection.
+  Result<Frame> next_control_frame();
   Result<std::vector<std::byte>> pull_from_peer(const TransferIntentPayload& intent, Digest* digest);
+  Result<std::vector<std::byte>> pull_over(TcpConnection& connection,
+                                           const TransferIntentPayload& intent, Digest* digest);
 
   ClusterAgentConfig config_;
   std::unique_ptr<TcpListener> listener_;
@@ -138,6 +144,12 @@ class ClusterAgent {
   /// Data connections that are being served, and the signal that the last of
   /// them has ended. Guarded by thread_mutex_.
   std::vector<std::shared_ptr<TcpConnection>> open_data_connections_;
+  /// The connection of the pull in progress, so that a stop can end it. Guarded
+  /// by thread_mutex_.
+  std::shared_ptr<TcpConnection> pull_connection_;
+  /// Frames received while an acknowledgement was awaited. Used by the thread
+  /// that runs the control loop only.
+  std::deque<Frame> deferred_frames_;
   std::condition_variable data_idle_;
   std::uintptr_t data_thread_{0};
   std::uint64_t data_connections_{0};

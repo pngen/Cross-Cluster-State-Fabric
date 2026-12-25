@@ -7,13 +7,16 @@
 #include <array>
 #include <cstring>
 #include <mutex>
+#include <cerrno>
 #include <string>
 #include <utility>
 #include <vector>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
@@ -36,6 +39,16 @@ constexpr SocketHandle kInvalidSocket = INVALID_SOCKET;
 int close_socket(SocketHandle handle) { return ::closesocket(handle); }
 int last_socket_error() { return ::WSAGetLastError(); }
 bool would_block(int error) { return error == WSAEWOULDBLOCK || error == WSAETIMEDOUT; }
+bool interrupted(int error) { return error == WSAEINTR; }
+/// A connection that ended before it was accepted says nothing about the listener.
+bool peer_gave_up(int error) { return error == WSAECONNRESET || error == WSAECONNABORTED; }
+
+int send_some(SocketHandle handle, const std::byte* data, int length) {
+  return ::send(handle, reinterpret_cast<const char*>(data), length, 0);
+}
+int receive_some(SocketHandle handle, std::byte* data, int length) {
+  return ::recv(handle, reinterpret_cast<char*>(data), length, 0);
+}
 #else
 using SocketHandle = int;
 constexpr SocketHandle kInvalidSocket = -1;
@@ -43,6 +56,20 @@ constexpr SocketHandle kInvalidSocket = -1;
 int close_socket(SocketHandle handle) { return ::close(handle); }
 int last_socket_error() { return errno; }
 bool would_block(int error) { return error == EAGAIN || error == EWOULDBLOCK || error == EINTR; }
+bool interrupted(int error) { return error == EINTR; }
+bool peer_gave_up(int error) { return error == ECONNABORTED || error == EINTR; }
+
+#if !defined(MSG_NOSIGNAL)
+#define MSG_NOSIGNAL 0
+#endif
+/// A peer that has gone is an error of this connection, not a signal that ends
+/// the process. The length never exceeds an int, and neither does the result.
+int send_some(SocketHandle handle, const std::byte* data, int length) {
+  return static_cast<int>(::send(handle, data, static_cast<std::size_t>(length), MSG_NOSIGNAL));
+}
+int receive_some(SocketHandle handle, std::byte* data, int length) {
+  return static_cast<int>(::recv(handle, data, static_cast<std::size_t>(length), 0));
+}
 #endif
 
 Error transport_error(ErrorCode code, const std::string& message) {
@@ -146,7 +173,12 @@ Result<std::unique_ptr<TcpConnection>> TcpConnection::connect(const std::string&
     if (handle == kInvalidSocket) {
       continue;
     }
-    if (::connect(handle, candidate->ai_addr, static_cast<int>(candidate->ai_addrlen)) == 0) {
+#if defined(_WIN32)
+    const int address_length = static_cast<int>(candidate->ai_addrlen);
+#else
+    const socklen_t address_length = candidate->ai_addrlen;
+#endif
+    if (::connect(handle, candidate->ai_addr, address_length) == 0) {
       break;
     }
     close_socket(handle);
@@ -178,8 +210,11 @@ Status TcpConnection::send_frame(const Frame& frame) {
     const std::size_t remaining = image.size() - offset;
     const int chunk = remaining > (1U << 20U) ? static_cast<int>(1U << 20U)
                                               : static_cast<int>(remaining);
-    const int written = ::send(static_cast<SocketHandle>(handle),
-                               reinterpret_cast<const char*>(image.data() + offset), chunk, 0);
+    const int written =
+        send_some(static_cast<SocketHandle>(handle), image.data() + offset, chunk);
+    if (written < 0 && interrupted(last_socket_error()) && handle_.load() != 0) {
+      continue;
+    }
     if (written <= 0) {
       return transport_error(ErrorCode::TRANSPORT_IO, "send failed");
     }
@@ -197,8 +232,8 @@ Result<Frame> TcpConnection::receive_frame(std::size_t max_payload) {
   std::size_t received = 0;
   while (received < header_bytes.size()) {
     const int chunk = static_cast<int>(header_bytes.size() - received);
-    const int read = ::recv(static_cast<SocketHandle>(handle),
-                            reinterpret_cast<char*>(header_bytes.data() + received), chunk, 0);
+    const int read = receive_some(static_cast<SocketHandle>(handle),
+                                  header_bytes.data() + received, chunk);
     if (read == 0) {
       if (received == 0) {
         return make_error(ErrorCode::TRANSPORT_CLOSED, "the peer closed the connection");
@@ -227,9 +262,8 @@ Result<Frame> TcpConnection::receive_frame(std::size_t max_payload) {
   std::size_t payload_received = 0;
   while (payload_received < frame.payload.size()) {
     const int chunk = static_cast<int>(frame.payload.size() - payload_received);
-    const int read = ::recv(static_cast<SocketHandle>(handle),
-                            reinterpret_cast<char*>(frame.payload.data() + payload_received), chunk,
-                            0);
+    const int read = receive_some(static_cast<SocketHandle>(handle),
+                                  frame.payload.data() + payload_received, chunk);
     if (read == 0) {
       return make_error(ErrorCode::FRAME_TRUNCATED, "the peer closed during a frame payload");
     }
@@ -254,6 +288,10 @@ TcpListener::~TcpListener() { close(); }
 void TcpListener::close() {
   const std::uintptr_t handle = handle_.exchange(0);
   if (handle != 0) {
+#if !defined(_WIN32)
+    // Closing alone does not wake an accept that is already blocked.
+    ::shutdown(static_cast<SocketHandle>(handle), SHUT_RDWR);
+#endif
     close_socket(static_cast<SocketHandle>(handle));
   }
 }
@@ -265,9 +303,19 @@ Result<std::unique_ptr<TcpListener>> TcpListener::bind(const std::string& addres
   if (handle == kInvalidSocket) {
     return transport_error(ErrorCode::TRANSPORT_IO, "socket creation failed");
   }
-  int reuse = 1;
-  ::setsockopt(handle, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse),
-               sizeof(reuse));
+  // On Windows SO_REUSEADDR would let a second process bind the port of a
+  // listener that is still serving and take its connections.
+  int option = 1;
+#if defined(_WIN32)
+  const int name = SO_EXCLUSIVEADDRUSE;
+#else
+  const int name = SO_REUSEADDR;
+#endif
+  if (::setsockopt(handle, SOL_SOCKET, name, reinterpret_cast<const char*>(&option),
+                   sizeof(option)) != 0) {
+    close_socket(handle);
+    return transport_error(ErrorCode::TRANSPORT_IO, "the listening socket cannot be configured");
+  }
   sockaddr_in endpoint{};
   endpoint.sin_family = AF_INET;
   endpoint.sin_port = htons(port);
@@ -298,20 +346,30 @@ Result<std::unique_ptr<TcpListener>> TcpListener::bind(const std::string& addres
 }
 
 Result<std::unique_ptr<TcpConnection>> TcpListener::accept() {
-  const std::uintptr_t handle = handle_.load();
-  if (handle == 0) {
-    return make_error(ErrorCode::TRANSPORT_CLOSED, "the listener is closed");
-  }
   sockaddr_in remote{};
+  SocketHandle accepted = kInvalidSocket;
+  while (accepted == kInvalidSocket) {
+    const std::uintptr_t handle = handle_.load();
+    if (handle == 0) {
+      return make_error(ErrorCode::TRANSPORT_CLOSED, "the listener is closed");
+    }
 #if defined(_WIN32)
-  int remote_length = sizeof(remote);
+    int remote_length = sizeof(remote);
 #else
-  socklen_t remote_length = sizeof(remote);
+    socklen_t remote_length = sizeof(remote);
 #endif
-  const SocketHandle accepted = ::accept(static_cast<SocketHandle>(handle),
-                                         reinterpret_cast<sockaddr*>(&remote), &remote_length);
-  if (accepted == kInvalidSocket) {
-    return make_error(ErrorCode::TRANSPORT_CLOSED, "the listener stopped accepting");
+    accepted = ::accept(static_cast<SocketHandle>(handle), reinterpret_cast<sockaddr*>(&remote),
+                        &remote_length);
+    if (accepted == kInvalidSocket) {
+      const int error = last_socket_error();
+      if (handle_.load() == 0) {
+        return make_error(ErrorCode::TRANSPORT_CLOSED, "the listener is closed");
+      }
+      if (!peer_gave_up(error)) {
+        return Error(ErrorCode::TRANSPORT_IO, "accept failed",
+                     "socket error " + std::to_string(error));
+      }
+    }
   }
   int flag = 1;
   ::setsockopt(accepted, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&flag),

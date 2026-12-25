@@ -70,12 +70,11 @@ class ChildProcess {
   ChildProcess() = default;
   void start_reader();
 
-  std::uintptr_t process_handle_{0};
-  std::uintptr_t thread_handle_{0};
-  std::uintptr_t pipe_read_{0};
+  [[maybe_unused]] std::uintptr_t process_handle_{0};
+  [[maybe_unused]] std::uintptr_t thread_handle_{0};
+  [[maybe_unused]] std::uintptr_t pipe_read_{0};
   std::uint32_t process_id_{0};
-  bool capture_output_{true};
-
+  [[maybe_unused]] bool capture_output_{true};
   struct OutputState;
   std::shared_ptr<OutputState> output_;
   std::thread reader_thread_;

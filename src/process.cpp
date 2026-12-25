@@ -4,8 +4,10 @@
 
 #include "ccsf/process.hpp"
 
+#include <algorithm>
 #include <condition_variable>
 #include <cstring>
+#include <cwchar>
 #include <deque>
 #include <mutex>
 #include <string>
@@ -15,7 +17,9 @@
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #else
 #include <spawn.h>
@@ -103,6 +107,45 @@ std::wstring to_wide(const std::string& text) {
   ::MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), wide.data(),
                         required);
   return wide;
+}
+
+/// The name of a "NAME=VALUE" entry. Entries such as "=C:=C:\\dir" begin with
+/// the separator, which then belongs to the name.
+std::wstring environment_name(const std::wstring& entry) {
+  return entry.substr(0, entry.find(L'=', 1));
+}
+
+/// The environment of this process with the given entries added. An added entry
+/// replaces an inherited one of the same name.
+std::wstring extended_environment(const std::vector<std::string>& additions) {
+  std::vector<std::wstring> entries;
+  if (wchar_t* inherited = ::GetEnvironmentStringsW(); inherited != nullptr) {
+    for (const wchar_t* entry = inherited; *entry != L'\0'; entry += std::wcslen(entry) + 1U) {
+      entries.emplace_back(entry);
+    }
+    ::FreeEnvironmentStringsW(inherited);
+  }
+  for (const std::string& addition : additions) {
+    const std::wstring wide = to_wide(addition);
+    if (wide.empty()) {
+      continue;
+    }
+    const std::wstring name = environment_name(wide);
+    entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                 [&name](const std::wstring& entry) {
+                                   return ::_wcsicmp(environment_name(entry).c_str(),
+                                                     name.c_str()) == 0;
+                                 }),
+                  entries.end());
+    entries.push_back(wide);
+  }
+  std::wstring block;
+  for (const std::wstring& entry : entries) {
+    block += entry;
+    block.push_back(L'\0');
+  }
+  block.push_back(L'\0');
+  return block;
 }
 
 }  // namespace
@@ -211,23 +254,21 @@ Result<std::unique_ptr<ChildProcess>> ChildProcess::spawn(const ProcessOptions& 
     return make_error(ErrorCode::INVALID_ARGUMENT, "the executable path is not valid UTF-8");
   }
   std::string command = build_command_line(options.executable, options.arguments);
-  std::vector<wchar_t> command_buffer(command.begin(), command.end());
+  const std::wstring wide_command = to_wide(command);
+  std::vector<wchar_t> command_buffer(wide_command.begin(), wide_command.end());
   command_buffer.push_back(L'\0');
   const std::wstring wide_directory = to_wide(options.working_directory);
 
-  std::string environment_block;
+  std::wstring environment_block;
   if (!options.environment.empty()) {
-    for (const std::string& entry : options.environment) {
-      environment_block += entry;
-      environment_block.push_back('\0');
-    }
-    environment_block.push_back('\0');
+    environment_block = extended_environment(options.environment);
   }
 
   DWORD flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
   const BOOL created = ::CreateProcessW(
       wide_executable.c_str(), command_buffer.data(), nullptr, nullptr,
-      options.capture_output ? TRUE : FALSE, flags, nullptr,
+      options.capture_output ? TRUE : FALSE, flags,
+      environment_block.empty() ? nullptr : environment_block.data(),
       wide_directory.empty() ? nullptr : wide_directory.c_str(), &startup, &information);
   if (options.capture_output) {
     ::CloseHandle(write_end);
@@ -265,7 +306,8 @@ Result<std::string> ChildProcess::wait_for_line(
         return matched;
       }
     }
-    if (state->ended && state->pending.empty()) {
+    // Lines the predicate did not accept stay buffered; no other will follow.
+    if (state->ended) {
       return make_error(ErrorCode::TRANSPORT_CLOSED, "the child closed its output stream");
     }
     state->condition.wait(guard);
@@ -342,7 +384,7 @@ ChildProcess::~ChildProcess() = default;
 
 void ChildProcess::start_reader() {}
 
-Result<std::unique_ptr<ChildProcess>> ChildProcess::spawn(const ProcessOptions& options) {
+Result<std::unique_ptr<ChildProcess>> ChildProcess::spawn(const ProcessOptions&) {
   return make_error(ErrorCode::NOT_SUPPORTED,
                     "child process management is implemented for Windows in this release");
 }

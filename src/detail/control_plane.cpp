@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <initializer_list>
 #include <string>
 #include <utility>
 
@@ -17,10 +18,7 @@ namespace {
 
 constexpr char kSnapshotName[] = "control.snapshot";
 constexpr char kJournalName[] = "control.journal";
-
-Error corrupt(std::string message) {
-  return Error(ErrorCode::PERSISTENCE_CORRUPT, std::move(message));
-}
+constexpr char kLockName[] = "control.lock";
 
 template <class T>
 bool decode_record(ByteReader& reader, T* out, const char* name) {
@@ -167,89 +165,153 @@ bool decode_effect(ByteReader& reader, Effect* effect) {
   return false;
 }
 
+namespace {
+
+std::uint64_t highest_of(std::initializer_list<std::uint64_t> values) noexcept {
+  return std::max(values);
+}
+
+// The highest identity each record holds, of every kind that is minted or that
+// a caller may choose. Evidence generations are minted from the same counter as
+// every other identity.
+
+std::uint64_t highest_identity(const StateGenerationRecord& record) noexcept {
+  return highest_of({record.state_id.value(), record.generation.value(),
+                     record.compatibility_id.value(), record.replica_set_id.value(),
+                     record.reconstruction.reconstruction_id.value()});
+}
+
+std::uint64_t highest_identity(const ClusterRecord& record) noexcept {
+  return highest_of({record.cluster_id.value(), record.incarnation.value(),
+                     record.worker_id.value(), record.worker_boot_id.value(),
+                     record.evidence.capability_generation.value(),
+                     record.evidence.health_generation.value(),
+                     record.evidence.topology_generation.value(),
+                     record.evidence.cost_generation.value(),
+                     record.evidence.evidence_generation.value()});
+}
+
+std::uint64_t highest_identity(const ReplicaRecord& record) noexcept {
+  return highest_of({record.replica_id.value(), record.replica_generation.value(),
+                     record.transfer_id.value(), record.operation_id.value(),
+                     record.evidence.integrity_generation.value(),
+                     record.evidence.evidence_generation.value(),
+                     record.evidence.capability_generation.value(),
+                     record.evidence.health_generation.value()});
+}
+
+std::uint64_t highest_identity(const ReplicaSetRecord& record) noexcept {
+  return highest_of({record.replica_set_id.value(), record.generation.value()});
+}
+
+std::uint64_t highest_identity(const OperationRecord& record) noexcept {
+  return highest_of({record.operation_id.value(), record.migration_id.value(),
+                     record.transfer_id.value(), record.reservation_id.value()});
+}
+
+std::uint64_t highest_identity(const TransferAuthorization& record) noexcept {
+  return highest_of({record.operation_id.value(), record.transfer_id.value(),
+                     record.reservation_id.value()});
+}
+
+std::uint64_t highest_identity(const OwnershipRecord& record) noexcept {
+  return record.commit.value();
+}
+
+std::uint64_t highest_identity(const CompatibilityRecord& record) noexcept {
+  return highest_of({record.compatibility_id.value(), record.generation.value()});
+}
+
+std::uint64_t highest_identity(const PlacementPolicyRecord& record) noexcept {
+  return highest_of({record.placement_policy_id.value(), record.generation.value()});
+}
+
+std::uint64_t highest_identity(const ReplicationPolicyRecord& record) noexcept {
+  return highest_of({record.replication_policy_id.value(), record.generation.value()});
+}
+
+std::uint64_t highest_identity(const Effect& effect) noexcept {
+  switch (effect.kind) {
+    case EffectKind::PUT_STATE: return highest_identity(effect.state);
+    case EffectKind::PUT_CLUSTER: return highest_identity(effect.cluster);
+    case EffectKind::PUT_REPLICA: return highest_identity(effect.replica);
+    case EffectKind::PUT_REPLICA_SET: return highest_identity(effect.replica_set);
+    case EffectKind::PUT_OPERATION: return highest_identity(effect.operation);
+    case EffectKind::PUT_AUTHORIZATION: return highest_identity(effect.authorization);
+    case EffectKind::PUT_OWNERSHIP: return highest_identity(effect.ownership);
+    case EffectKind::PUT_COMPATIBILITY: return highest_identity(effect.compatibility);
+    case EffectKind::PUT_PLACEMENT_POLICY: return highest_identity(effect.placement_policy);
+    case EffectKind::PUT_REPLICATION_POLICY: return highest_identity(effect.replication_policy);
+    case EffectKind::SET_NEXT_ID: return effect.scalar;
+    case EffectKind::PUT_COUNTERS:
+    case EffectKind::SET_EPOCH: return 0;
+  }
+  return 0;
+}
+
+std::uint64_t following(std::uint64_t value) noexcept {
+  return value == ~std::uint64_t{0} ? value : value + 1U;
+}
+
+template <class Map, class Key>
+std::size_t added_to(const Map& map, const Key& key) {
+  return map.find(key) == map.end() ? 1U : 0U;
+}
+
+}  // namespace
+
 void ControlPlane::apply(const Effect& effect) {
-  auto bump = [this](std::uint64_t value) {
-    if (value >= next_id) {
-      next_id = value + 1U;
-    }
-  };
+  if (effect.kind != EffectKind::SET_NEXT_ID) {
+    next_id = std::max(next_id, following(highest_identity(effect)));
+  }
   switch (effect.kind) {
     case EffectKind::PUT_STATE: {
       const StateGenerationRecord& record = effect.state;
-      bump(record.state_id.value());
-      bump(record.generation.value());
-      bump(record.compatibility_id.value());
-      bump(record.replica_set_id.value());
-      bump(record.reconstruction.reconstruction_id.value());
       states[StateKey{record.state_id, record.generation}] = record;
       break;
     }
     case EffectKind::PUT_CLUSTER: {
       const ClusterRecord& record = effect.cluster;
-      bump(record.cluster_id.value());
-      bump(record.incarnation.value());
-      bump(record.worker_id.value());
-      bump(record.worker_boot_id.value());
       clusters[record.cluster_id] = record;
       break;
     }
     case EffectKind::PUT_REPLICA: {
       const ReplicaRecord& record = effect.replica;
-      bump(record.replica_id.value());
-      bump(record.replica_generation.value());
-      bump(record.transfer_id.value());
-      bump(record.operation_id.value());
       replicas[record.replica_id] = record;
       break;
     }
     case EffectKind::PUT_REPLICA_SET: {
       const ReplicaSetRecord& record = effect.replica_set;
-      bump(record.replica_set_id.value());
-      bump(record.generation.value());
       replica_sets[StateKey{record.state_id, record.state_generation}] = record;
       break;
     }
     case EffectKind::PUT_OPERATION: {
       const OperationRecord& record = effect.operation;
-      bump(record.operation_id.value());
-      bump(record.migration_id.value());
-      bump(record.transfer_id.value());
-      bump(record.reservation_id.value());
       operations[record.operation_id] = record;
       break;
     }
     case EffectKind::PUT_AUTHORIZATION: {
       const TransferAuthorization& record = effect.authorization;
-      bump(record.operation_id.value());
-      bump(record.transfer_id.value());
-      bump(record.reservation_id.value());
       authorizations[record.operation_id] = record;
       break;
     }
     case EffectKind::PUT_OWNERSHIP: {
       const OwnershipRecord& record = effect.ownership;
-      bump(record.commit.value());
       ownership[StateKey{record.state_id, record.state_generation}] = record;
       break;
     }
     case EffectKind::PUT_COMPATIBILITY: {
       const CompatibilityRecord& record = effect.compatibility;
-      bump(record.compatibility_id.value());
-      bump(record.generation.value());
       compatibility_records[record.compatibility_id] = record;
       break;
     }
     case EffectKind::PUT_PLACEMENT_POLICY: {
       const PlacementPolicyRecord& record = effect.placement_policy;
-      bump(record.placement_policy_id.value());
-      bump(record.generation.value());
       placement_policies[record.placement_policy_id] = record;
       break;
     }
     case EffectKind::PUT_REPLICATION_POLICY: {
       const ReplicationPolicyRecord& record = effect.replication_policy;
-      bump(record.replication_policy_id.value());
-      bump(record.generation.value());
       replication_policies[record.replication_policy_id] = record;
       break;
     }
@@ -273,6 +335,103 @@ std::size_t ControlPlane::record_count() const noexcept {
   return states.size() + clusters.size() + replicas.size() + replica_sets.size() +
          operations.size() + authorizations.size() + ownership.size() +
          compatibility_records.size() + placement_policies.size() + replication_policies.size();
+}
+
+Status ControlPlane::admits(const std::vector<Effect>& effects,
+                            std::uint64_t maximum_records) const {
+  std::size_t new_states = 0;
+  std::size_t new_clusters = 0;
+  std::size_t new_replicas = 0;
+  std::size_t new_operations = 0;
+  std::size_t new_compatibility = 0;
+  std::size_t new_placement = 0;
+  std::size_t new_replication = 0;
+  std::size_t added = 0;
+  for (const Effect& effect : effects) {
+    if (highest_identity(effect) > kHighestIdentity) {
+      return make_error(ErrorCode::INVALID_ARGUMENT,
+                        "an identity at the end of the identity range cannot be recorded");
+    }
+    switch (effect.kind) {
+      case EffectKind::PUT_STATE:
+        new_states += added_to(states, StateKey{effect.state.state_id, effect.state.generation});
+        break;
+      case EffectKind::PUT_CLUSTER:
+        new_clusters += added_to(clusters, effect.cluster.cluster_id);
+        break;
+      case EffectKind::PUT_REPLICA:
+        new_replicas += added_to(replicas, effect.replica.replica_id);
+        break;
+      case EffectKind::PUT_REPLICA_SET:
+        added += added_to(replica_sets, StateKey{effect.replica_set.state_id,
+                                                 effect.replica_set.state_generation});
+        break;
+      case EffectKind::PUT_OPERATION:
+        new_operations += added_to(operations, effect.operation.operation_id);
+        break;
+      case EffectKind::PUT_AUTHORIZATION:
+        added += added_to(authorizations, effect.authorization.operation_id);
+        break;
+      case EffectKind::PUT_OWNERSHIP:
+        added += added_to(ownership, StateKey{effect.ownership.state_id,
+                                              effect.ownership.state_generation});
+        break;
+      case EffectKind::PUT_COMPATIBILITY:
+        new_compatibility += added_to(compatibility_records, effect.compatibility.compatibility_id);
+        break;
+      case EffectKind::PUT_PLACEMENT_POLICY:
+        new_placement += added_to(placement_policies, effect.placement_policy.placement_policy_id);
+        break;
+      case EffectKind::PUT_REPLICATION_POLICY:
+        new_replication +=
+            added_to(replication_policies, effect.replication_policy.replication_policy_id);
+        break;
+      case EffectKind::PUT_COUNTERS:
+      case EffectKind::SET_EPOCH:
+      case EffectKind::SET_NEXT_ID:
+        break;
+    }
+  }
+  added += new_states + new_clusters + new_replicas + new_operations + new_compatibility +
+           new_placement + new_replication;
+  if (added == 0U) {
+    return Status{};
+  }
+  const auto within = [](std::size_t held, std::size_t extra, std::size_t bound) {
+    return extra == 0U || held + extra <= bound;
+  };
+  if (record_count() + added > maximum_records ||
+      !within(states.size(), new_states, kMaxDecodedStates) ||
+      !within(clusters.size(), new_clusters, kMaxDecodedClusters) ||
+      !within(replicas.size(), new_replicas, kMaxDecodedReplicas) ||
+      !within(operations.size(), new_operations, kMaxDecodedOperations) ||
+      !within(compatibility_records.size(), new_compatibility, kMaxDecodedClusters) ||
+      !within(placement_policies.size(), new_placement, kMaxDecodedClusters) ||
+      !within(replication_policies.size(), new_replication, kMaxDecodedClusters)) {
+    return make_error(ErrorCode::RESOURCE_EXHAUSTED,
+                      "the control plane already holds the maximum number of governed records");
+  }
+  return Status{};
+}
+
+void ControlPlane::restore_identity_counter() noexcept {
+  std::uint64_t highest = 0;
+  const auto cover = [&highest](const auto& records) {
+    for (const auto& entry : records) {
+      highest = std::max(highest, highest_identity(entry.second));
+    }
+  };
+  cover(states);
+  cover(clusters);
+  cover(replicas);
+  cover(replica_sets);
+  cover(operations);
+  cover(authorizations);
+  cover(ownership);
+  cover(compatibility_records);
+  cover(placement_policies);
+  cover(replication_policies);
+  next_id = std::max(next_id, following(highest));
 }
 
 void ControlPlane::recompute_derived_counters() noexcept {
@@ -712,8 +871,9 @@ std::vector<std::byte> encode_journal_record(const std::vector<Effect>& effects,
   return record.data();
 }
 
-bool decode_journal_record(ByteSpan payload, JournalRecordImage* record) {
-  ByteReader reader(payload);
+namespace {
+
+bool decode_journal_payload(ByteReader& reader, JournalRecordImage* record) {
   std::uint16_t command = 0;
   if (!reader.u16(&command)) {
     return false;
@@ -736,8 +896,7 @@ bool decode_journal_record(ByteSpan payload, JournalRecordImage* record) {
     return false;
   }
   record->effects.clear();
-  record->effects.reserve(count);
-  for (std::uint16_t index = 0; index < count; ++index) {
+  for (std::uint32_t index = 0; index < count; ++index) {
     Effect effect;
     if (!decode_effect(reader, &effect)) {
       return false;
@@ -745,6 +904,19 @@ bool decode_journal_record(ByteSpan payload, JournalRecordImage* record) {
     record->effects.push_back(std::move(effect));
   }
   return reader.require_end();
+}
+
+}  // namespace
+
+bool decode_journal_record(ByteSpan payload, JournalRecordImage* record, Error* error) {
+  ByteReader reader(payload);
+  if (decode_journal_payload(reader, record)) {
+    return true;
+  }
+  if (error != nullptr) {
+    *error = reader.error();
+  }
+  return false;
 }
 
 Result<JournalScanResult> scan_journal(ByteSpan image) {
@@ -841,11 +1013,31 @@ Result<std::unique_ptr<PersistenceStore>> PersistenceStore::open(const std::stri
   if (!created) {
     return created.error();
   }
-  return std::unique_ptr<PersistenceStore>(new PersistenceStore(directory));
+  std::unique_ptr<PersistenceStore> store(new PersistenceStore(directory));
+  Status locked = store->lock_.acquire(join_path(directory, kLockName));
+  if (!locked) {
+    return locked.error();
+  }
+  return store;
+}
+
+Result<ControlPlane> PersistenceStore::inspect(const std::string& directory,
+                                               std::uint64_t max_records) {
+  if (directory.empty()) {
+    return make_error(ErrorCode::INVALID_ARGUMENT, "persistence directory must not be empty");
+  }
+  const PersistenceStore store(directory);
+  auto loaded = store.load(max_records);
+  if (loaded && !loaded.value().recovered) {
+    return Error(ErrorCode::NOT_FOUND, "no durable control plane exists there", directory);
+  }
+  return loaded;
 }
 
 Result<ControlPlane> PersistenceStore::load(std::uint64_t max_records) const {
   ControlPlane plane;
+  bool found = false;
+  std::uint64_t snapshot_sequence = 0;
   auto exists = file_exists(snapshot_path());
   if (!exists) {
     return exists.error();
@@ -916,6 +1108,8 @@ Result<ControlPlane> PersistenceStore::load(std::uint64_t max_records) const {
       return Error(ErrorCode::PERSISTENCE_CORRUPT, "snapshot payload has trailing bytes");
     }
     plane.durable_sequence = sequence;
+    snapshot_sequence = sequence;
+    found = true;
   }
 
   auto journal_exists = file_exists(journal_path());
@@ -934,7 +1128,14 @@ Result<ControlPlane> PersistenceStore::load(std::uint64_t max_records) const {
     const JournalScanResult& scan = scanned.value();
     plane.journal_records = scan.complete_records;
     plane.journal_tail_truncated = scan.trailing_partial_bytes == 0 ? 0U : 1U;
+    found = found || scan.header_bytes != 0U;
     for (const JournalRecordImage& record : scan.records) {
+      if (record.sequence <= snapshot_sequence) {
+        // The snapshot already holds this record, and what recovery changed
+        // since. A crash came between the replacement of the snapshot and the
+        // reset of the journal.
+        continue;
+      }
       for (const Effect& effect : record.effects) {
         plane.apply(effect);
       }
@@ -953,50 +1154,8 @@ Result<ControlPlane> PersistenceStore::load(std::uint64_t max_records) const {
   }
 
   plane.persistence_enabled = true;
-  plane.recovered = true;
-  plane.next_id = 1;
-  std::uint64_t highest = 0;
-  for (const auto& entry : plane.states) {
-    highest = std::max(highest, entry.second.state_id.value());
-    highest = std::max(highest, entry.second.generation.value());
-    highest = std::max(highest, entry.second.replica_set_id.value());
-    highest = std::max(highest, entry.second.compatibility_id.value());
-  }
-  for (const auto& entry : plane.clusters) {
-    highest = std::max(highest, entry.second.cluster_id.value());
-    highest = std::max(highest, entry.second.incarnation.value());
-    highest = std::max(highest, entry.second.worker_id.value());
-    highest = std::max(highest, entry.second.worker_boot_id.value());
-  }
-  for (const auto& entry : plane.replicas) {
-    highest = std::max(highest, entry.second.replica_id.value());
-    highest = std::max(highest, entry.second.replica_generation.value());
-  }
-  for (const auto& entry : plane.replica_sets) {
-    highest = std::max(highest, entry.second.replica_set_id.value());
-    highest = std::max(highest, entry.second.generation.value());
-  }
-  for (const auto& entry : plane.operations) {
-    highest = std::max(highest, entry.second.operation_id.value());
-    highest = std::max(highest, entry.second.migration_id.value());
-    highest = std::max(highest, entry.second.transfer_id.value());
-    highest = std::max(highest, entry.second.reservation_id.value());
-  }
-  for (const auto& entry : plane.authorizations) {
-    highest = std::max(highest, entry.second.operation_id.value());
-    highest = std::max(highest, entry.second.transfer_id.value());
-  }
-  for (const auto& entry : plane.compatibility_records) {
-    highest = std::max(highest, entry.second.compatibility_id.value());
-  }
-  for (const auto& entry : plane.placement_policies) {
-    highest = std::max(highest, entry.second.placement_policy_id.value());
-  }
-  for (const auto& entry : plane.replication_policies) {
-    highest = std::max(highest, entry.second.replication_policy_id.value());
-  }
-  plane.next_id = highest + 1U;
-
+  plane.recovered = found;
+  plane.restore_identity_counter();
   if (plane.record_count() > max_records) {
     return Error(ErrorCode::RESOURCE_EXHAUSTED,
                  "durable control plane holds more records than the configured bound");
@@ -1008,30 +1167,66 @@ Result<ControlPlane> PersistenceStore::load(std::uint64_t max_records) const {
   return plane;
 }
 
-Status PersistenceStore::append(const std::vector<Effect>& effects, std::uint64_t sequence,
-                                Tick tick, CoordinatorEpoch epoch) {
-  const std::vector<std::byte> record = encode_journal_record(effects, sequence, tick, epoch);
+Result<std::vector<std::byte>> PersistenceStore::encode_checked(const std::vector<Effect>& effects,
+                                                                std::uint64_t sequence, Tick tick,
+                                                                CoordinatorEpoch epoch) {
+  if (effects.size() > kMaxJournalEffectsPerRecord) {
+    return make_error(ErrorCode::RESOURCE_EXHAUSTED,
+                      "the mutation changes more records than one journal record can hold");
+  }
+  std::vector<std::byte> record = encode_journal_record(effects, sequence, tick, epoch);
+  if (record.size() - kRecordHeaderBytes > kMaxPayloadBytes) {
+    return make_error(ErrorCode::RESOURCE_EXHAUSTED,
+                      "the mutation exceeds the bound of one journal record");
+  }
+  JournalRecordImage image;
+  Error error;
+  if (!decode_journal_record(ByteSpan(record).subspan(kRecordHeaderBytes), &image, &error)) {
+    return Error(ErrorCode::INVALID_ARGUMENT,
+                 "the mutation holds a value the durable control plane could not read back",
+                 error.message);
+  }
+  return record;
+}
+
+Status PersistenceStore::append(ByteSpan record) {
   auto exists = file_exists(journal_path());
   if (!exists) {
     return exists.error();
   }
   if (!exists.value()) {
-    ByteWriter header;
-    header.u32(kJournalMagic);
-    header.u16(kControlPlaneFormatVersion);
-    header.u16(0);
-    header.u32(0);
-    ByteWriter finalized;
-    finalized.u32(kJournalMagic);
-    finalized.u16(kControlPlaneFormatVersion);
-    finalized.u16(0);
-    finalized.u32(crc32c(header.data()));
-    Status written = append_file_durable(journal_path(), finalized.data());
-    if (!written) {
-      return written.error();
+    Status created = reset_journal();
+    if (!created) {
+      return created.error();
     }
   }
-  return append_file_durable(journal_path(), record);
+  auto size = file_size(journal_path());
+  if (!size) {
+    return size.error();
+  }
+  if (complete_bytes_ != 0U && size.value() > complete_bytes_) {
+    // An earlier append failed after part of its record had reached the file. A
+    // record behind that part could never be read.
+    Status cut = truncate_file_durable(journal_path(), complete_bytes_);
+    if (!cut) {
+      return cut.error();
+    }
+    size = complete_bytes_;
+  }
+  if (size.value() + record.size() > kMaxControlPlaneFileBytes) {
+    return Error(ErrorCode::RESOURCE_EXHAUSTED,
+                 "the journal has reached the bound up to which it is read back", journal_path());
+  }
+  complete_bytes_ = size.value();
+  Status appended = append_file_durable(journal_path(), record);
+  if (!appended) {
+    // The mutation is refused, so its record must not be replayed either, however
+    // much of it was written. If this fails the next append tries again.
+    (void)truncate_file_durable(journal_path(), complete_bytes_);
+    return appended;
+  }
+  complete_bytes_ += record.size();
+  return appended;
 }
 
 std::vector<std::byte> PersistenceStore::encode_snapshot(const ControlPlane& plane) {
@@ -1061,17 +1256,7 @@ std::vector<std::byte> PersistenceStore::encode_snapshot(const ControlPlane& pla
   return image.data();
 }
 
-Status PersistenceStore::write_checkpoint(ByteSpan snapshot_image) {
-  const std::string snapshot_tmp = snapshot_path() + ".tmp";
-  Status written = write_file_durable(snapshot_tmp, snapshot_image);
-  if (!written) {
-    return written.error();
-  }
-  Status replaced = atomic_replace(snapshot_tmp, snapshot_path());
-  if (!replaced) {
-    return replaced.error();
-  }
-
+Status PersistenceStore::reset_journal() {
   ByteWriter journal_header;
   journal_header.u32(kJournalMagic);
   journal_header.u16(kControlPlaneFormatVersion);
@@ -1082,13 +1267,33 @@ Status PersistenceStore::write_checkpoint(ByteSpan snapshot_image) {
   journal_image.u16(kControlPlaneFormatVersion);
   journal_image.u16(0);
   journal_image.u32(crc32c(journal_header.data()));
-
   const std::string journal_tmp = journal_path() + ".tmp";
   Status journal_written = write_file_durable(journal_tmp, journal_image.data());
   if (!journal_written) {
     return journal_written.error();
   }
-  return atomic_replace(journal_tmp, journal_path());
+  Status replaced = atomic_replace(journal_tmp, journal_path());
+  if (replaced) {
+    complete_bytes_ = journal_image.size();
+  }
+  return replaced;
+}
+
+Status PersistenceStore::write_checkpoint(ByteSpan snapshot_image) {
+  if (snapshot_image.size() > kSnapshotHeaderBytes + kMaxPayloadBytes) {
+    return make_error(ErrorCode::RESOURCE_EXHAUSTED,
+                      "the snapshot exceeds the bound up to which it is read back");
+  }
+  const std::string snapshot_tmp = snapshot_path() + ".tmp";
+  Status written = write_file_durable(snapshot_tmp, snapshot_image);
+  if (!written) {
+    return written.error();
+  }
+  Status replaced = atomic_replace(snapshot_tmp, snapshot_path());
+  if (!replaced) {
+    return replaced.error();
+  }
+  return reset_journal();
 }
 
 Status PersistenceStore::checkpoint(const ControlPlane& plane) {

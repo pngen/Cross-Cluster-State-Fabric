@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <exception>
 #include <map>
 #include <mutex>
 #include <string>
@@ -23,7 +25,10 @@ using detail::encode_id;
 
 namespace {
 
-constexpr std::size_t kMaxFindings = 256;
+/// Every entry of a list takes at least its length field, so a list that fits
+/// into a frame never holds more.
+constexpr std::size_t kMaxFindings = kMaxFramePayloadBytes / sizeof(std::uint32_t);
+constexpr std::chrono::milliseconds kAcceptRetryDelay{50};
 constexpr std::size_t kMaxReasonBytes = 4096;
 
 void encode_string_list(ByteWriter& writer, const std::vector<std::string>& values) {
@@ -222,26 +227,6 @@ bool decode_explanation(ByteReader& reader, Explanation* value) {
          decode_string_list(reader, &value->lines, kMaxFindings) && reader.at_end();
 }
 
-bool decode_id_list(ByteReader& reader, std::vector<ReplicaId>* out) {
-  std::uint32_t count = 0;
-  if (!reader.u32(&count)) {
-    return false;
-  }
-  if (count > kMaxFindings) {
-    reader.fail(ErrorCode::RESOURCE_EXHAUSTED, "declared replica list exceeds the bound");
-    return false;
-  }
-  out->clear();
-  for (std::uint32_t index = 0; index < count; ++index) {
-    ReplicaId id;
-    if (!detail::decode_id(reader, &id)) {
-      return false;
-    }
-    out->push_back(id);
-  }
-  return true;
-}
-
 }  // namespace
 
 const char* to_string(ControlOperation operation) noexcept {
@@ -318,8 +303,38 @@ struct Coordinator::Shared {
   std::vector<std::shared_ptr<Session>> sessions;
   std::atomic<bool> stopping{false};
   std::atomic<bool> shutdown_requested{false};
+  /// One thread per connection, with the announcement that it has finished.
+  struct Worker {
+    std::thread thread;
+    std::shared_ptr<std::atomic<bool>> finished;
+  };
   std::mutex workers_mutex;
-  std::vector<std::thread> workers;
+  std::vector<Worker> workers;
+
+  /// Joins the connection threads that have finished, or all of them.
+  void join_workers(bool all) {
+    std::vector<Worker> ended;
+    {
+      std::lock_guard<std::mutex> guard(workers_mutex);
+      auto kept = workers.begin();
+      for (Worker& worker : workers) {
+        if (all || worker.finished->load()) {
+          ended.push_back(std::move(worker));
+        } else {
+          if (&*kept != &worker) {
+            *kept = std::move(worker);
+          }
+          ++kept;
+        }
+      }
+      workers.erase(kept, workers.end());
+    }
+    for (Worker& worker : ended) {
+      if (worker.thread.joinable()) {
+        worker.thread.join();
+      }
+    }
+  }
 };
 
 Coordinator::~Coordinator() { request_stop(); }
@@ -329,6 +344,15 @@ Result<std::unique_ptr<Coordinator>> Coordinator::start(const CoordinatorConfig&
   coordinator->config_ = config;
   coordinator->sockets_ = std::make_unique<SocketRuntime>();
   coordinator->shared_ = std::make_shared<Shared>();
+
+  // The port is taken first. Opening the durable state advances its epoch and
+  // fences what was authorized before, which a coordinator that cannot serve
+  // must not do.
+  auto listener = TcpListener::bind(config.bind_address, config.port, 16);
+  if (!listener) {
+    return listener.error();
+  }
+  coordinator->listener_ = std::move(listener.value());
 
   FabricConfig fabric_config;
   fabric_config.coordinator_id = config.coordinator_id;
@@ -344,11 +368,6 @@ Result<std::unique_ptr<Coordinator>> Coordinator::start(const CoordinatorConfig&
   }
   coordinator->fabric_ = std::move(fabric.value());
 
-  auto listener = TcpListener::bind(config.bind_address, config.port, 16);
-  if (!listener) {
-    return listener.error();
-  }
-  coordinator->listener_ = std::move(listener.value());
   if (config.trace) {
     config.trace("coordinator " + config.coordinator_id.str() + " listening on port " +
                  std::to_string(coordinator->listener_->port()) + " at epoch " +
@@ -392,7 +411,7 @@ Frame Coordinator::make_response(bool ok, ErrorCode code, const std::string& det
   ByteWriter writer;
   writer.u32(ok ? 1U : 0U);
   writer.u16(static_cast<std::uint16_t>(code));
-  writer.str(detail);
+  writer.str(std::string_view(detail).substr(0, kMaxReasonBytes));
   writer.blob(ByteSpan(body.data(), body.size()));
   Frame frame;
   frame.header.message_type = MessageType::CONTROL_RESPONSE;
@@ -405,9 +424,27 @@ Result<void> Coordinator::handle_agent_hello(std::shared_ptr<Session> session,
                                              const Frame& frame) {
   ByteReader reader(frame.payload_span());
   HelloPayload hello;
-  if (!decode(reader, &hello)) {
-    return make_error(ErrorCode::FRAME_CORRUPT, "malformed HELLO");
+  const bool readable = decode(reader, &hello);
+  if (!readable || hello.listen_port > 0xFFFFU) {
+    // The agent is told why. A connection that merely closes looks like a
+    // coordinator that is down.
+    HelloAckPayload refusal;
+    refusal.coordinator_id = config_.coordinator_id;
+    refusal.coordinator_epoch = fabric_->coordinator_epoch();
+    refusal.accepted = 0;
+    refusal.detail = readable ? "HELLO names a data port outside the port range"
+                              : "malformed HELLO: " + reader.error().to_string();
+    ByteWriter refused;
+    encode(refused, refusal);
+    Frame reply;
+    reply.header.message_type = MessageType::HELLO_ACK;
+    reply.header.coordinator_epoch = refusal.coordinator_epoch;
+    reply.payload = refused.data();
+    std::lock_guard<std::mutex> guard(session->send_mutex);
+    (void)session->connection->send_frame(reply);
+    return make_error(ErrorCode::FRAME_CORRUPT, refusal.detail);
   }
+
   ClusterRegistration registration;
   registration.cluster_id = hello.cluster_id;
   registration.region = hello.region;
@@ -421,7 +458,14 @@ Result<void> Coordinator::handle_agent_hello(std::shared_ptr<Session> session,
   registration.health = ClusterHealthState::HEALTHY;
   registration.expected_coordinator_epoch = hello.expected_coordinator_epoch;
 
+  // The registration and the session that stands for it are one step: of two
+  // sessions that register a cluster at the same time the one whose incarnation
+  // is live is also the one that receives its transfer intents. Nothing else is
+  // sent on the session before it has been acknowledged.
+  std::lock_guard<std::mutex> sending(session->send_mutex);
+  std::unique_lock<std::mutex> registering(shared_->agents_mutex);
   auto registered = fabric_->register_cluster(registration);
+
   HelloAckPayload ack;
   ack.cluster_id = hello.cluster_id;
   ack.coordinator_id = config_.coordinator_id;
@@ -441,18 +485,15 @@ Result<void> Coordinator::handle_agent_hello(std::shared_ptr<Session> session,
     session->host = host_of(session->connection->peer());
     session->data_port = static_cast<std::uint16_t>(hello.listen_port);
     session->is_agent = true;
-    {
-      std::lock_guard<std::mutex> guard(shared_->agents_mutex);
-      shared_->agents[hello.cluster_id] = session;
-    }
+    shared_->agents[hello.cluster_id] = session;
   }
+  registering.unlock();
   ByteWriter writer;
   encode(writer, ack);
   Frame reply;
   reply.header.message_type = MessageType::HELLO_ACK;
   reply.header.coordinator_epoch = ack.coordinator_epoch;
   reply.payload = writer.data();
-  std::lock_guard<std::mutex> guard(session->send_mutex);
   return session->connection->send_frame(reply);
 }
 
@@ -479,6 +520,14 @@ Result<void> Coordinator::handle_agent_frame(std::shared_ptr<Session> session,
     update.has_capabilities = true;
     update.has_capacity = true;
     update.expected_coordinator_epoch = evidence.expected_coordinator_epoch;
+    // EVIDENCE does not carry everything HELLO registered. What it leaves out
+    // is unchanged, not withdrawn.
+    if (auto known = fabric_->query_cluster(evidence.cluster_id); known) {
+      const ClusterCapabilities& registered = known.value().capabilities;
+      update.capabilities.storage_classes = registered.storage_classes;
+      update.capabilities.encryption_at_rest = registered.encryption_at_rest;
+      update.capabilities.attestation = registered.attestation;
+    }
     if (evidence.cluster_id != session->cluster_id) {
       ack.ok = 0;
       ack.code = ErrorCode::AUTHORITY_NOT_ESTABLISHED;
@@ -507,7 +556,7 @@ Result<void> Coordinator::handle_agent_frame(std::shared_ptr<Session> session,
     progress.cluster_id = session->cluster_id;
     progress.cluster_incarnation = report.cluster_incarnation;
     progress.worker_boot_id = report.worker_boot_id;
-    progress.expected_coordinator_epoch = fabric_->coordinator_epoch();
+    progress.expected_coordinator_epoch = frame.header.coordinator_epoch;
     progress.bytes_transferred = report.bytes_transferred;
     auto recorded = fabric_->record_transfer_progress(progress);
     if (!recorded) {
@@ -535,7 +584,7 @@ Result<void> Coordinator::handle_agent_frame(std::shared_ptr<Session> session,
       progress.cluster_id = session->cluster_id;
       progress.cluster_incarnation = report.cluster_incarnation;
       progress.worker_boot_id = report.worker_boot_id;
-      progress.expected_coordinator_epoch = fabric_->coordinator_epoch();
+      progress.expected_coordinator_epoch = frame.header.coordinator_epoch;
       progress.failed = true;
       progress.failure_reason = report.detail;
       auto recorded = fabric_->record_transfer_progress(progress);
@@ -557,7 +606,7 @@ Result<void> Coordinator::handle_agent_frame(std::shared_ptr<Session> session,
       completion.cluster_id = session->cluster_id;
       completion.cluster_incarnation = report.cluster_incarnation;
       completion.worker_boot_id = report.worker_boot_id;
-      completion.expected_coordinator_epoch = fabric_->coordinator_epoch();
+      completion.expected_coordinator_epoch = frame.header.coordinator_epoch;
       completion.bytes_transferred = report.bytes_transferred;
       completion.measured_digest = report.measured_digest;
       completion.transfer_complete = true;
@@ -586,7 +635,7 @@ Result<void> Coordinator::handle_agent_frame(std::shared_ptr<Session> session,
     verification.cluster_id = session->cluster_id;
     verification.cluster_incarnation = report.cluster_incarnation;
     verification.worker_boot_id = report.worker_boot_id;
-    verification.expected_coordinator_epoch = fabric_->coordinator_epoch();
+    verification.expected_coordinator_epoch = frame.header.coordinator_epoch;
     verification.integrity_verified = report.integrity_verified != 0U;
     verification.measured_digest = report.measured_digest;
     verification.compatibility_verified = report.compatibility_verified != 0U;
@@ -628,6 +677,9 @@ Result<void> Coordinator::handle_agent_frame(std::shared_ptr<Session> session,
   } else {
     return make_error(ErrorCode::PROTOCOL_UNSUPPORTED, "unexpected agent message type");
   }
+  // The report is recorded. Whoever awaits the operation learns it also when
+  // the agent has gone and the acknowledgement below cannot be delivered.
+  shared_->wake();
 
   ByteWriter writer;
   encode(writer, ack);
@@ -668,7 +720,7 @@ Result<std::vector<std::byte>> Coordinator::dispatch(ControlOperation operation,
     }
     case ControlOperation::REGISTER_STATE: {
       StateGenerationSpec spec;
-      if (!detail::decode(reader, &spec)) {
+      if (!detail::decode(reader, &spec) || !reader.at_end()) {
         return make_error(ErrorCode::INVALID_ARGUMENT, "malformed REGISTER_STATE arguments");
       }
       auto result = fabric_->register_state(spec);
@@ -683,7 +735,7 @@ Result<std::vector<std::byte>> Coordinator::dispatch(ControlOperation operation,
       StateGeneration generation;
       CommitId commit_id;
       if (!detail::decode_id(reader, &state_id) || !detail::decode_id(reader, &generation) ||
-          !detail::decode_id(reader, &commit_id)) {
+          !detail::decode_id(reader, &commit_id) || !reader.at_end()) {
         return make_error(ErrorCode::INVALID_ARGUMENT, "malformed COMMIT_STATE arguments");
       }
       auto result = fabric_->commit_state_generation(state_id, generation, commit_id);
@@ -696,7 +748,8 @@ Result<std::vector<std::byte>> Coordinator::dispatch(ControlOperation operation,
     case ControlOperation::QUERY_STATE: {
       StateId state_id;
       StateGeneration generation;
-      if (!detail::decode_id(reader, &state_id) || !detail::decode_id(reader, &generation)) {
+      if (!detail::decode_id(reader, &state_id) || !detail::decode_id(reader, &generation) ||
+          !reader.at_end()) {
         return make_error(ErrorCode::INVALID_ARGUMENT, "malformed QUERY_STATE arguments");
       }
       auto result = fabric_->query_state(state_id, generation);
@@ -719,7 +772,7 @@ Result<std::vector<std::byte>> Coordinator::dispatch(ControlOperation operation,
     }
     case ControlOperation::REGISTER_REPLICA: {
       ReplicaRegistration registration;
-      if (!detail::decode(reader, &registration)) {
+      if (!detail::decode(reader, &registration) || !reader.at_end()) {
         return make_error(ErrorCode::INVALID_ARGUMENT, "malformed REGISTER_REPLICA arguments");
       }
       auto result = fabric_->register_replica(registration);
@@ -731,7 +784,7 @@ Result<std::vector<std::byte>> Coordinator::dispatch(ControlOperation operation,
     }
     case ControlOperation::TRANSFER_COMPLETION: {
       TransferCompletion completion;
-      if (!detail::decode(reader, &completion)) {
+      if (!detail::decode(reader, &completion) || !reader.at_end()) {
         return make_error(ErrorCode::INVALID_ARGUMENT, "malformed TRANSFER_COMPLETION arguments");
       }
       auto result = fabric_->record_transfer_completion(completion);
@@ -741,9 +794,21 @@ Result<std::vector<std::byte>> Coordinator::dispatch(ControlOperation operation,
       detail::encode(body, result.value());
       break;
     }
+    case ControlOperation::TRANSFER_PROGRESS: {
+      TransferProgress progress;
+      if (!detail::decode(reader, &progress) || !reader.at_end()) {
+        return make_error(ErrorCode::INVALID_ARGUMENT, "malformed TRANSFER_PROGRESS arguments");
+      }
+      auto result = fabric_->record_transfer_progress(progress);
+      if (!result) {
+        return result.error();
+      }
+      detail::encode(body, result.value());
+      break;
+    }
     case ControlOperation::VERIFY_REPLICA: {
       ReplicaVerification verification;
-      if (!detail::decode(reader, &verification)) {
+      if (!detail::decode(reader, &verification) || !reader.at_end()) {
         return make_error(ErrorCode::INVALID_ARGUMENT, "malformed VERIFY_REPLICA arguments");
       }
       auto result = fabric_->verify_replica(verification);
@@ -755,7 +820,7 @@ Result<std::vector<std::byte>> Coordinator::dispatch(ControlOperation operation,
     }
     case ControlOperation::COMMIT_REPLICA: {
       ReplicaCommit commit;
-      if (!detail::decode(reader, &commit)) {
+      if (!detail::decode(reader, &commit) || !reader.at_end()) {
         return make_error(ErrorCode::INVALID_ARGUMENT, "malformed COMMIT_REPLICA arguments");
       }
       auto result = fabric_->commit_replica(commit);
@@ -767,7 +832,7 @@ Result<std::vector<std::byte>> Coordinator::dispatch(ControlOperation operation,
     }
     case ControlOperation::QUERY_REPLICA: {
       ReplicaId replica_id;
-      if (!detail::decode_id(reader, &replica_id)) {
+      if (!detail::decode_id(reader, &replica_id) || !reader.at_end()) {
         return make_error(ErrorCode::INVALID_ARGUMENT, "malformed QUERY_REPLICA arguments");
       }
       auto result = fabric_->query_replica(replica_id);
@@ -780,7 +845,8 @@ Result<std::vector<std::byte>> Coordinator::dispatch(ControlOperation operation,
     case ControlOperation::LIST_REPLICAS: {
       StateId state_id;
       StateGeneration generation;
-      if (!detail::decode_id(reader, &state_id) || !detail::decode_id(reader, &generation)) {
+      if (!detail::decode_id(reader, &state_id) || !detail::decode_id(reader, &generation) ||
+          !reader.at_end()) {
         return make_error(ErrorCode::INVALID_ARGUMENT, "malformed LIST_REPLICAS arguments");
       }
       auto result = fabric_->list_replicas(state_id, generation);
@@ -799,13 +865,13 @@ Result<std::vector<std::byte>> Coordinator::dispatch(ControlOperation operation,
           make_error(ErrorCode::INVALID_ARGUMENT, "unset");
       if (operation == ControlOperation::AUTHORIZE_REPLICATION) {
         ReplicationRequest request;
-        if (!detail::decode(reader, &request)) {
+        if (!detail::decode(reader, &request) || !reader.at_end()) {
           return make_error(ErrorCode::INVALID_ARGUMENT, "malformed replication request");
         }
         authorized = fabric_->authorize_replication(request);
       } else {
         MigrationRequest request;
-        if (!detail::decode(reader, &request)) {
+        if (!detail::decode(reader, &request) || !reader.at_end()) {
           return make_error(ErrorCode::INVALID_ARGUMENT, "malformed migration request");
         }
         authorized = fabric_->authorize_migration(request);
@@ -828,6 +894,13 @@ Result<std::vector<std::byte>> Coordinator::dispatch(ControlOperation operation,
         shared_->wake();
         return error;
       };
+      if (auth.transfer_bytes.known() &&
+          auth.transfer_bytes.bytes >
+              std::min<std::uint64_t>(config_.maximum_payload_bytes, kMaxFramePayloadBytes)) {
+        return withdraw(make_error(ErrorCode::RESOURCE_EXHAUSTED,
+                                   "the state exceeds the payload bound of the reference "
+                                   "transfer"));
+      }
       std::shared_ptr<Session> destination;
       std::shared_ptr<Session> source;
       {
@@ -897,7 +970,7 @@ Result<std::vector<std::byte>> Coordinator::dispatch(ControlOperation operation,
     }
     case ControlOperation::COMMIT_OPERATION: {
       OperationCommit commit;
-      if (!detail::decode(reader, &commit)) {
+      if (!detail::decode(reader, &commit) || !reader.at_end()) {
         return make_error(ErrorCode::INVALID_ARGUMENT, "malformed COMMIT_OPERATION arguments");
       }
       auto result = fabric_->commit_operation(commit);
@@ -910,7 +983,7 @@ Result<std::vector<std::byte>> Coordinator::dispatch(ControlOperation operation,
     }
     case ControlOperation::CANCEL_OPERATION: {
       OperationCancellation cancellation;
-      if (!detail::decode(reader, &cancellation)) {
+      if (!detail::decode(reader, &cancellation) || !reader.at_end()) {
         return make_error(ErrorCode::INVALID_ARGUMENT, "malformed CANCEL_OPERATION arguments");
       }
       auto result = fabric_->cancel_operation(cancellation);
@@ -924,7 +997,7 @@ Result<std::vector<std::byte>> Coordinator::dispatch(ControlOperation operation,
     case ControlOperation::QUERY_OPERATION:
     case ControlOperation::AWAIT_OPERATION: {
       OperationId operation_id;
-      if (!detail::decode_id(reader, &operation_id)) {
+      if (!detail::decode_id(reader, &operation_id) || !reader.at_end()) {
         return make_error(ErrorCode::INVALID_ARGUMENT, "malformed operation identity");
       }
       if (operation == ControlOperation::QUERY_OPERATION) {
@@ -946,7 +1019,8 @@ Result<std::vector<std::byte>> Coordinator::dispatch(ControlOperation operation,
           return result.error();
         }
         const OperationRecord& record = result.value();
-        if (record.state == OperationState::PREPARED || record.is_terminal()) {
+        if (record.state == OperationState::PREPARED || record.is_terminal() ||
+            record.state == OperationState::OUTCOME_UNKNOWN) {
           detail::encode(body, record);
           break;
         }
@@ -967,7 +1041,7 @@ Result<std::vector<std::byte>> Coordinator::dispatch(ControlOperation operation,
     }
     case ControlOperation::QUERY_AUTHORIZATION: {
       OperationId operation_id;
-      if (!detail::decode_id(reader, &operation_id)) {
+      if (!detail::decode_id(reader, &operation_id) || !reader.at_end()) {
         return make_error(ErrorCode::INVALID_ARGUMENT, "malformed operation identity");
       }
       auto result = fabric_->query_authorization(operation_id);
@@ -982,7 +1056,7 @@ Result<std::vector<std::byte>> Coordinator::dispatch(ControlOperation operation,
       StateGeneration generation;
       ClusterId cluster_id;
       if (!detail::decode_id(reader, &state_id) || !detail::decode_id(reader, &generation) ||
-          !detail::decode_id(reader, &cluster_id)) {
+          !detail::decode_id(reader, &cluster_id) || !reader.at_end()) {
         return make_error(ErrorCode::INVALID_ARGUMENT, "malformed EVALUATE_REUSE arguments");
       }
       auto result = fabric_->evaluate_reuse(state_id, generation, cluster_id);
@@ -995,7 +1069,8 @@ Result<std::vector<std::byte>> Coordinator::dispatch(ControlOperation operation,
     case ControlOperation::RECONCILE_REPLICA_SET: {
       StateId state_id;
       StateGeneration generation;
-      if (!detail::decode_id(reader, &state_id) || !detail::decode_id(reader, &generation)) {
+      if (!detail::decode_id(reader, &state_id) || !detail::decode_id(reader, &generation) ||
+          !reader.at_end()) {
         return make_error(ErrorCode::INVALID_ARGUMENT, "malformed reconcile arguments");
       }
       auto result = fabric_->reconcile_replica_set(state_id, generation);
@@ -1007,7 +1082,7 @@ Result<std::vector<std::byte>> Coordinator::dispatch(ControlOperation operation,
     }
     case ControlOperation::PLAN_REPLICATION: {
       ReplicationRequest request;
-      if (!detail::decode(reader, &request)) {
+      if (!detail::decode(reader, &request) || !reader.at_end()) {
         return make_error(ErrorCode::INVALID_ARGUMENT, "malformed replication request");
       }
       auto result = fabric_->plan_replication(request);
@@ -1020,7 +1095,8 @@ Result<std::vector<std::byte>> Coordinator::dispatch(ControlOperation operation,
     case ControlOperation::EXPLAIN_REPLICA_SET: {
       StateId state_id;
       StateGeneration generation;
-      if (!detail::decode_id(reader, &state_id) || !detail::decode_id(reader, &generation)) {
+      if (!detail::decode_id(reader, &state_id) || !detail::decode_id(reader, &generation) ||
+          !reader.at_end()) {
         return make_error(ErrorCode::INVALID_ARGUMENT, "malformed explanation arguments");
       }
       auto result = fabric_->explain_replica_set_state(state_id, generation);
@@ -1036,7 +1112,7 @@ Result<std::vector<std::byte>> Coordinator::dispatch(ControlOperation operation,
       std::string reason;
       if (!detail::decode_id(reader, &cluster_id) ||
           !detail::decode_id(reader, &incarnation) ||
-          !reader.str(kMaxReasonBytes, &reason)) {
+          !reader.str(kMaxReasonBytes, &reason) || !reader.at_end()) {
         return make_error(ErrorCode::INVALID_ARGUMENT, "malformed unreachable arguments");
       }
       auto result = fabric_->mark_cluster_unreachable(cluster_id, incarnation, reason);
@@ -1049,7 +1125,8 @@ Result<std::vector<std::byte>> Coordinator::dispatch(ControlOperation operation,
     case ControlOperation::RETIRE_CLUSTER: {
       ClusterId cluster_id;
       ClusterIncarnationId incarnation;
-      if (!detail::decode_id(reader, &cluster_id) || !detail::decode_id(reader, &incarnation)) {
+      if (!detail::decode_id(reader, &cluster_id) || !detail::decode_id(reader, &incarnation) ||
+          !reader.at_end()) {
         return make_error(ErrorCode::INVALID_ARGUMENT, "malformed retire arguments");
       }
       auto result = fabric_->retire_cluster(cluster_id, incarnation);
@@ -1061,7 +1138,7 @@ Result<std::vector<std::byte>> Coordinator::dispatch(ControlOperation operation,
     }
     case ControlOperation::REINCARNATE_CLUSTER: {
       ClusterRegistration registration;
-      if (!detail::decode(reader, &registration)) {
+      if (!detail::decode(reader, &registration) || !reader.at_end()) {
         return make_error(ErrorCode::INVALID_ARGUMENT, "malformed reincarnation arguments");
       }
       auto result = fabric_->register_cluster(registration);
@@ -1073,7 +1150,7 @@ Result<std::vector<std::byte>> Coordinator::dispatch(ControlOperation operation,
     }
     case ControlOperation::REVALIDATE_REPLICA: {
       ReplicaTransition transition;
-      if (!detail::decode(reader, &transition)) {
+      if (!detail::decode(reader, &transition) || !reader.at_end()) {
         return make_error(ErrorCode::INVALID_ARGUMENT, "malformed revalidation arguments");
       }
       auto result = fabric_->revalidate_replica(transition);
@@ -1085,7 +1162,7 @@ Result<std::vector<std::byte>> Coordinator::dispatch(ControlOperation operation,
     }
     case ControlOperation::PUBLISH_COMPATIBILITY: {
       CompatibilityRecord record;
-      if (!detail::decode(reader, &record)) {
+      if (!detail::decode(reader, &record) || !reader.at_end()) {
         return make_error(ErrorCode::INVALID_ARGUMENT, "malformed compatibility record");
       }
       auto result = fabric_->publish_compatibility(record);
@@ -1097,7 +1174,7 @@ Result<std::vector<std::byte>> Coordinator::dispatch(ControlOperation operation,
     }
     case ControlOperation::PUBLISH_REPLICATION_POLICY: {
       ReplicationPolicyRecord policy;
-      if (!detail::decode(reader, &policy)) {
+      if (!detail::decode(reader, &policy) || !reader.at_end()) {
         return make_error(ErrorCode::INVALID_ARGUMENT, "malformed replication policy");
       }
       auto result = fabric_->publish_replication_policy(policy);
@@ -1109,7 +1186,7 @@ Result<std::vector<std::byte>> Coordinator::dispatch(ControlOperation operation,
     }
     case ControlOperation::PUBLISH_PLACEMENT_POLICY: {
       PlacementPolicyRecord policy;
-      if (!detail::decode(reader, &policy)) {
+      if (!detail::decode(reader, &policy) || !reader.at_end()) {
         return make_error(ErrorCode::INVALID_ARGUMENT, "malformed placement policy");
       }
       auto result = fabric_->publish_placement_policy(policy);
@@ -1128,7 +1205,6 @@ Result<std::vector<std::byte>> Coordinator::dispatch(ControlOperation operation,
       break;
     }
     case ControlOperation::INVALID:
-    case ControlOperation::TRANSFER_PROGRESS:
     default:
       return make_error(ErrorCode::PROTOCOL_UNSUPPORTED, "unsupported control operation");
   }
@@ -1163,10 +1239,29 @@ Result<void> Coordinator::handle_connection(std::unique_ptr<TcpConnection> conne
     release_session(session);
     return make_error(ErrorCode::SHUTTING_DOWN, "the coordinator is stopping");
   }
+  Result<void> outcome = Status{};
+  try {
+    outcome = serve_session(session);
+  } catch (const std::exception& failure) {
+    // One connection that cannot be served ends alone.
+    outcome = make_error(ErrorCode::INTERNAL_ERROR, failure.what());
+  }
+  if (session->cluster_id.valid()) {
+    // Only this session's own registration is removed: the cluster may have
+    // registered again on a newer session that is still serving it.
+    std::lock_guard<std::mutex> guard(shared_->agents_mutex);
+    auto registered = shared_->agents.find(session->cluster_id);
+    if (registered != shared_->agents.end() && registered->second == session) {
+      shared_->agents.erase(registered);
+    }
+  }
+  release_session(session);
+  return outcome;
+}
 
+Result<void> Coordinator::serve_session(const std::shared_ptr<Session>& session) {
   auto first = session->connection->receive_frame(config_.maximum_payload_bytes);
   if (!first) {
-    (void)release_session(session);
     return first.error();
   }
   if (first.value().header.message_type == MessageType::HELLO) {
@@ -1183,23 +1278,12 @@ Result<void> Coordinator::handle_connection(std::unique_ptr<TcpConnection> conne
         break;
       }
     }
-    if (session->cluster_id.valid()) {
-      // Only this session's own registration is removed: the cluster may have
-      // registered again on a newer session that is still serving it.
-      std::lock_guard<std::mutex> guard(shared_->agents_mutex);
-      auto registered = shared_->agents.find(session->cluster_id);
-      if (registered != shared_->agents.end() && registered->second == session) {
-        shared_->agents.erase(registered);
-      }
-    }
-    release_session(session);
     if (!hello) {
       return hello.error();
     }
     return Status{};
   }
   if (first.value().header.message_type != MessageType::CONTROL_REQUEST) {
-    release_session(session);
     return make_error(ErrorCode::PROTOCOL_UNSUPPORTED,
                       "the first frame must be HELLO or a control request");
   }
@@ -1209,7 +1293,8 @@ Result<void> Coordinator::handle_connection(std::unique_ptr<TcpConnection> conne
     ByteReader reader(frame.payload_span());
     std::uint16_t raw_operation = 0;
     std::vector<std::byte> arguments;
-    if (!reader.u16(&raw_operation) || !reader.blob(config_.maximum_payload_bytes, &arguments)) {
+    if (!reader.u16(&raw_operation) || !reader.blob(config_.maximum_payload_bytes, &arguments) ||
+        !reader.require_end()) {
       Frame failure = make_response(
           false, ErrorCode::FRAME_CORRUPT,
           "malformed control request: payload " + std::to_string(frame.payload.size()) +
@@ -1226,21 +1311,33 @@ Result<void> Coordinator::handle_connection(std::unique_ptr<TcpConnection> conne
         (void)session->connection->send_frame(failure);
       } else {
         auto result = dispatch(operation, ByteSpan(arguments.data(), arguments.size()));
+        // Any request may have moved an operation that a controller awaits, and
+        // some record an adverse outcome that they answer with an error.
+        shared_->wake();
         Frame response;
         if (result) {
           response = make_response(true, ErrorCode::OK, "ok", result.value());
+          if (response.payload.size() > kMaxFramePayloadBytes) {
+            response = make_response(false, ErrorCode::RESOURCE_EXHAUSTED,
+                                     "the answer exceeds the bound of one frame", {});
+          }
         } else {
           response = make_response(false, result.error().code, result.error().to_string(), {});
         }
-        std::lock_guard<std::mutex> guard(session->send_mutex);
-        Status sent = session->connection->send_frame(response);
+        bool sent = false;
+        {
+          std::lock_guard<std::mutex> guard(session->send_mutex);
+          sent = session->connection->send_frame(response).has_value();
+        }
+        // An accepted shutdown takes place also when the controller has gone
+        // before it could be told.
+        if (shared_->shutdown_requested) {
+          request_stop();
+          break;
+        }
         if (!sent) {
           break;
         }
-      }
-      if (shared_->shutdown_requested) {
-        request_stop();
-        break;
       }
     }
     auto next = session->connection->receive_frame(config_.maximum_payload_bytes);
@@ -1249,33 +1346,47 @@ Result<void> Coordinator::handle_connection(std::unique_ptr<TcpConnection> conne
     }
     frame = std::move(next.value());
   }
-  release_session(session);
   return Status{};
 }
 
 Result<void> Coordinator::serve() {
+  Result<void> outcome = Status{};
   for (;;) {
     auto accepted = listener_->accept();
     if (!accepted) {
-      break;
-    }
-    std::unique_ptr<TcpConnection> connection = std::move(accepted.value());
-    std::shared_ptr<Shared> shared = shared_;
-    std::lock_guard<std::mutex> guard(shared->workers_mutex);
-    shared->workers.emplace_back([this, connection = std::move(connection)]() mutable {
-      (void)handle_connection(std::move(connection));
-    });
-  }
-  {
-    std::lock_guard<std::mutex> guard(shared_->workers_mutex);
-    for (std::thread& worker : shared_->workers) {
-      if (worker.joinable()) {
-        worker.join();
+      if (shared_->stopping || accepted.error().code == ErrorCode::TRANSPORT_CLOSED) {
+        break;
       }
+      // Being out of descriptors or buffers passes; the service must not end
+      // over it, nor spin until it does.
+      std::this_thread::sleep_for(kAcceptRetryDelay);
+      continue;
     }
-    shared_->workers.clear();
+    shared_->join_workers(false);
+    auto finished = std::make_shared<std::atomic<bool>>(false);
+    try {
+      std::lock_guard<std::mutex> guard(shared_->workers_mutex);
+      shared_->workers.reserve(shared_->workers.size() + 1U);
+      Shared::Worker worker;
+      worker.finished = finished;
+      worker.thread = std::thread(
+          [this, finished, connection = std::move(accepted.value())]() mutable {
+            try {
+              (void)handle_connection(std::move(connection));
+            } catch (const std::exception&) {
+              // The connection could not even be registered; it is closed.
+            }
+            finished->store(true);
+          });
+      shared_->workers.push_back(std::move(worker));
+    } catch (const std::exception&) {
+      // No thread or no memory for this connection: it is closed, and the
+      // others go on.
+      std::this_thread::sleep_for(kAcceptRetryDelay);
+    }
   }
-  return Status{};
+  shared_->join_workers(true);
+  return outcome;
 }
 
 // --- controller client ------------------------------------------------------
@@ -1305,16 +1416,26 @@ Result<std::vector<std::byte>> CoordinatorClient::call(ControlOperation operatio
   Frame frame;
   frame.header.message_type = MessageType::CONTROL_REQUEST;
   frame.payload = writer.data();
+  if (frame.payload.size() > kMaxFramePayloadBytes) {
+    return make_error(ErrorCode::FRAME_TOO_LARGE, "the request exceeds the bound of one frame");
+  }
+  // A connection on which a request failed is not used again: the answer that
+  // was missed could still arrive and would be taken for the next one's.
+  const auto abandon = [this](Error error) {
+    connection_->close();
+    return error;
+  };
   Status sent = connection_->send_frame(frame);
   if (!sent) {
-    return sent.error();
+    return abandon(sent.error());
   }
   auto reply = connection_->receive_frame(kMaxFramePayloadBytes);
   if (!reply) {
-    return reply.error();
+    return abandon(reply.error());
   }
   if (reply.value().header.message_type != MessageType::CONTROL_RESPONSE) {
-    return make_error(ErrorCode::PROTOCOL_UNSUPPORTED, "unexpected control response type");
+    return abandon(
+        make_error(ErrorCode::PROTOCOL_UNSUPPORTED, "unexpected control response type"));
   }
   ByteReader reader(reply.value().payload_span());
   std::uint32_t ok = 0;
@@ -1322,8 +1443,8 @@ Result<std::vector<std::byte>> CoordinatorClient::call(ControlOperation operatio
   std::string detail;
   std::vector<std::byte> body;
   if (!reader.u32(&ok) || !reader.u16(&code) || !reader.str(kMaxReasonBytes, &detail) ||
-      !reader.blob(kMaxFramePayloadBytes, &body)) {
-    return make_error(ErrorCode::FRAME_CORRUPT, "malformed control response");
+      !reader.blob(kMaxFramePayloadBytes, &body) || !reader.require_end() || ok > 1U) {
+    return abandon(make_error(ErrorCode::FRAME_CORRUPT, "malformed control response"));
   }
   if (ok == 0U) {
     return Error(static_cast<ErrorCode>(code), detail);
@@ -1408,7 +1529,7 @@ Result<std::vector<ClusterRecord>> CoordinatorClient::list_clusters() {
   }
   ByteReader reader(ByteSpan(body.value().data(), body.value().size()));
   std::uint32_t count = 0;
-  if (!reader.u32(&count) || count > 1024U) {
+  if (!reader.u32(&count)) {
     return make_error(ErrorCode::FRAME_CORRUPT, "malformed cluster list");
   }
   std::vector<ClusterRecord> records;
@@ -1524,7 +1645,7 @@ Result<std::vector<ReplicaRecord>> CoordinatorClient::list_replicas(StateId stat
   }
   ByteReader reader(ByteSpan(body.value().data(), body.value().size()));
   std::uint32_t count = 0;
-  if (!reader.u32(&count) || count > 4096U) {
+  if (!reader.u32(&count)) {
     return make_error(ErrorCode::FRAME_CORRUPT, "malformed replica list");
   }
   std::vector<ReplicaRecord> records;
@@ -1653,7 +1774,7 @@ Result<std::vector<OperationRecord>> CoordinatorClient::list_operations() {
   }
   ByteReader reader(ByteSpan(body.value().data(), body.value().size()));
   std::uint32_t count = 0;
-  if (!reader.u32(&count) || count > 4096U) {
+  if (!reader.u32(&count)) {
     return make_error(ErrorCode::FRAME_CORRUPT, "malformed operation list");
   }
   std::vector<OperationRecord> records;

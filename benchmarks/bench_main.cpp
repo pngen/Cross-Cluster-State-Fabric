@@ -294,6 +294,8 @@ int main() {
     const auto save_start = Clock::now();
     (void)persistent.value()->persist();
     report("checkpoint save", 1U, seconds_since(save_start));
+    // A durable control plane has one owner at a time.
+    persistent.value().reset();
     const auto load_start = Clock::now();
     auto reloaded = Fabric::open(config);
     if (!reloaded) {

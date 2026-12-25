@@ -39,7 +39,7 @@ std::uint32_t crc32c_extend(std::uint32_t previous, std::span<const std::byte> d
         (crc ^ std::to_integer<std::uint8_t>(raw)) & 0xFFU);
     crc = kTable[index] ^ (crc >> 8U);
   }
-  return crc ^ kInitial;
+  return crc ^ kFinalXor;
 }
 
 std::uint32_t crc32c(std::span<const std::byte> data) noexcept {

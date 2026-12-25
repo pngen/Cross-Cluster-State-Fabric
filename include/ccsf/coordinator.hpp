@@ -103,6 +103,7 @@ class Coordinator {
 
   struct Session;
   Result<void> handle_connection(std::unique_ptr<TcpConnection> connection);
+  Result<void> serve_session(const std::shared_ptr<Session>& session);
   void release_session(const std::shared_ptr<Session>& session);
   Result<void> handle_agent_hello(std::shared_ptr<Session> session, const Frame& frame);
   Result<void> handle_agent_frame(std::shared_ptr<Session> session, const Frame& frame);

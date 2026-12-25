@@ -13,10 +13,16 @@ int main(int argc, char** argv) {
   using namespace ccsf;
   const app::Arguments arguments = app::parse(argc, argv);
 
+  arguments.allow({"--coordinator-host", "--coordinator-port", "--data-bind", "--cluster",
+                   "--region", "--site", "--failure-domain", "--descriptor", "--tag", "--storage",
+                   "--accelerator", "--capacity-bytes", "--used-bytes", "--inbound-bytes",
+                   "--transfer-slots", "--utilization-per-mille", "--log"},
+                  {"--encryption-at-rest", "--attestation"});
+
   ClusterAgentConfig config;
   config.coordinator_host = arguments.value("--coordinator-host", "127.0.0.1");
   config.coordinator_port =
-      static_cast<std::uint16_t>(arguments.number("--coordinator-port", 0));
+      static_cast<std::uint16_t>(arguments.number("--coordinator-port", 0, 65535));
   config.data_bind_address = arguments.value("--data-bind", "127.0.0.1");
   config.cluster_id = ClusterId::from_value(arguments.number("--cluster", 0));
   config.region = RegionId::from_value(arguments.number("--region", 1));
@@ -32,9 +38,15 @@ int main(int argc, char** argv) {
   config.capacity.used_logical_bytes = arguments.number("--used-bytes", 1ULL << 30U);
   config.capacity.inbound_bytes_per_tick = arguments.number("--inbound-bytes", 1ULL << 28U);
   config.capacity.free_transfer_slots =
-      static_cast<std::uint32_t>(arguments.number("--transfer-slots", 8));
+      static_cast<std::uint32_t>(arguments.number("--transfer-slots", 8, 0xFFFFFFFFU));
   config.capacity.utilization_per_mille =
-      static_cast<std::uint32_t>(arguments.number("--utilization-per-mille", 100));
+      static_cast<std::uint32_t>(arguments.number("--utilization-per-mille", 100, 1000));
+  if (!arguments.problem().empty()) {
+    std::fprintf(stderr, "invalid arguments: %s\n", arguments.problem().c_str());
+    std::fflush(stderr);
+    return 2;
+  }
+
   app::TraceHandle trace =
       std::make_shared<app::TraceFile>(arguments.value("--log", std::string()));
   config.trace = app::trace_callback(trace);

@@ -5,17 +5,15 @@
 #include "ccsf/cluster_agent.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
+#include <exception>
+#include <random>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
-#if defined(_WIN32)
-#include <process.h>
-#else
-#include <unistd.h>
-#endif
 
 #include "ccsf/digest.hpp"
 
@@ -24,12 +22,23 @@ namespace {
 
 constexpr std::size_t kDataChunkBytes = 256U * 1024U;
 
-std::uint64_t current_process_identity() {
-#if defined(_WIN32)
-  return static_cast<std::uint64_t>(::_getpid());
-#else
-  return static_cast<std::uint64_t>(::getpid());
-#endif
+/// Acknowledgements the agent does not wait for, tolerated before the one it
+/// does wait for.
+constexpr int kMaxUnrelatedFrames = 8;
+/// Work the coordinator may send while the agent waits for an acknowledgement.
+constexpr std::size_t kMaxDeferredFrames = 4096;
+constexpr std::chrono::milliseconds kAcceptRetryDelay{50};
+
+/// Mints the identity of this process start. A process id would not do: the
+/// operating system hands the same one out again, in a container even every
+/// time, and a restarted agent whose store is empty would then pass for the one
+/// that still held the bytes. The value stays far below the end of the identity
+/// range, because the coordinator mints above every identity it has seen.
+std::uint64_t mint_boot_identity() {
+  std::random_device source;
+  const std::uint64_t high = source() & 0xFFFFU;
+  const std::uint64_t low = source() & 0xFFFFFFFFU;
+  return (1ULL << 48U) | (high << 32U) | low;
 }
 
 void set_error(std::mutex& mutex, std::string& slot, const std::string& text) {
@@ -112,7 +121,7 @@ Result<std::unique_ptr<ClusterAgent>> ClusterAgent::start(const ClusterAgentConf
   agent->config_ = config;
   agent->sockets_ = std::make_unique<SocketRuntime>();
   agent->worker_id_ = WorkerId::from_value(config.cluster_id.value());
-  agent->worker_boot_id_ = WorkerBootId::from_value(current_process_identity());
+  agent->worker_boot_id_ = WorkerBootId::from_value(mint_boot_identity());
   auto listener = TcpListener::bind(config.data_bind_address, 0, 4);
   if (!listener) {
     return listener.error();
@@ -206,12 +215,19 @@ Result<void> ClusterAgent::connect_and_register() {
   if (!evidence_sent) {
     return evidence_sent.error();
   }
-  auto evidence_reply = control_->receive_frame(config_.maximum_payload_bytes);
+  // The cluster is registered, so a transfer intent may already come before the
+  // acknowledgement. It is kept until serve() runs.
+  auto evidence_reply = await_acknowledgement(MessageType::EVIDENCE_ACK);
   if (!evidence_reply) {
     return evidence_reply.error();
   }
-  if (evidence_reply.value().header.message_type != MessageType::EVIDENCE_ACK) {
-    return make_error(ErrorCode::PROTOCOL_UNSUPPORTED, "the coordinator did not acknowledge EVIDENCE");
+  ByteReader evidence_reader(evidence_reply.value().payload_span());
+  SimplePayload evidence_ack;
+  if (!decode(evidence_reader, &evidence_ack)) {
+    return make_error(ErrorCode::FRAME_CORRUPT, "malformed EVIDENCE_ACK");
+  }
+  if (evidence_ack.ok == 0U) {
+    return Error(evidence_ack.code, "the coordinator refused the evidence", evidence_ack.detail);
   }
   return Status{};
 }
@@ -220,7 +236,11 @@ void ClusterAgent::data_loop() {
   for (;;) {
     auto accepted = listener_->accept();
     if (!accepted) {
-      return;
+      if (stopping_ || accepted.error().code == ErrorCode::TRANSPORT_CLOSED) {
+        return;
+      }
+      std::this_thread::sleep_for(kAcceptRetryDelay);
+      continue;
     }
     std::shared_ptr<TcpConnection> connection = std::move(accepted.value());
     {
@@ -234,8 +254,7 @@ void ClusterAgent::data_loop() {
     }
     // The worker uses this agent until it has announced, under the lock, that
     // its connection has ended; serve() waits for that announcement.
-    std::thread worker([this, connection]() {
-      handle_data_connection(*connection);
+    const auto finished = [this, connection]() {
       std::lock_guard<std::mutex> guard(thread_mutex_);
       connection->close();
       open_data_connections_.erase(std::remove(open_data_connections_.begin(),
@@ -246,8 +265,20 @@ void ClusterAgent::data_loop() {
       }
       ++data_connections_;
       data_idle_.notify_all();
-    });
-    worker.detach();
+    };
+    try {
+      std::thread worker([this, connection, finished]() {
+        try {
+          handle_data_connection(*connection);
+        } catch (const std::exception&) {
+          // One connection that cannot be served ends alone.
+        }
+        finished();
+      });
+      worker.detach();
+    } catch (const std::exception&) {
+      finished();
+    }
   }
 }
 
@@ -264,26 +295,36 @@ void ClusterAgent::handle_data_connection(TcpConnection& connection) {
         return;
       }
       const Digest digest = store_.digest_of(request.replica_id);
-      const std::uint64_t total = store_.size_of(request.replica_id);
-      if (total == 0U) {
+      const std::uint64_t held = store_.size_of(request.replica_id);
+      const std::uint64_t begin = std::min(request.offset, held);
+      const std::uint64_t end =
+          request.length == 0U ? held : begin + std::min(request.length, held - begin);
+      if (begin == end) {
+        // Nothing to send. The digest tells a replica that is hosted and holds
+        // no bytes in this range from one that is not hosted at all.
         DataChunkPayload chunk;
         chunk.state_id = request.state_id;
         chunk.state_generation = request.state_generation;
         chunk.replica_id = request.replica_id;
-        chunk.offset = 0;
+        chunk.offset = begin;
+        chunk.digest = digest;
         chunk.last = 1;
         ByteWriter writer;
         encode(writer, chunk);
         Frame reply;
         reply.header.message_type = MessageType::DATA_CHUNK;
         reply.payload = writer.data();
-        (void)connection.send_frame(reply);
-        return;
+        if (!connection.send_frame(reply)) {
+          return;
+        }
+        continue;
       }
-      std::uint64_t offset = request.offset;
-      while (offset < total) {
+      std::uint64_t offset = begin;
+      while (offset < end) {
         std::vector<std::byte> slice;
-        if (!store_.read(request.replica_id, offset, kDataChunkBytes, &slice)) {
+        if (!store_.read(request.replica_id, offset,
+                         std::min<std::uint64_t>(kDataChunkBytes, end - offset), &slice) ||
+            slice.empty()) {
           return;
         }
         DataChunkPayload chunk;
@@ -294,7 +335,7 @@ void ClusterAgent::handle_data_connection(TcpConnection& connection) {
         chunk.digest = digest;
         chunk.bytes = std::move(slice);
         offset += static_cast<std::uint64_t>(chunk.bytes.size());
-        chunk.last = offset >= total ? 1U : 0U;
+        chunk.last = offset >= end ? 1U : 0U;
         ByteWriter writer;
         encode(writer, chunk);
         Frame reply;
@@ -307,6 +348,7 @@ void ClusterAgent::handle_data_connection(TcpConnection& connection) {
       }
       continue;
     }
+
     if (frame.value().header.message_type == MessageType::HOST_STATE) {
       ByteReader reader(frame.value().payload_span());
       HostStatePayload host;
@@ -340,11 +382,30 @@ void ClusterAgent::handle_data_connection(TcpConnection& connection) {
 
 Result<std::vector<std::byte>> ClusterAgent::pull_from_peer(const TransferIntentPayload& intent,
                                                             Digest* digest) {
-  auto connection = TcpConnection::connect(intent.source_host,
-                                           static_cast<std::uint16_t>(intent.source_data_port));
-  if (!connection) {
-    return connection.error();
+  auto connected = TcpConnection::connect(intent.source_host,
+                                          static_cast<std::uint16_t>(intent.source_data_port));
+  if (!connected) {
+    return connected.error();
   }
+  const std::shared_ptr<TcpConnection> connection = std::move(connected.value());
+  {
+    std::lock_guard<std::mutex> guard(thread_mutex_);
+    if (stopping_) {
+      return make_error(ErrorCode::SHUTTING_DOWN, "the agent is stopping");
+    }
+    pull_connection_ = connection;
+  }
+  auto pulled = pull_over(*connection, intent, digest);
+  {
+    std::lock_guard<std::mutex> guard(thread_mutex_);
+    pull_connection_.reset();
+  }
+  return pulled;
+}
+
+Result<std::vector<std::byte>> ClusterAgent::pull_over(TcpConnection& connection,
+                                                       const TransferIntentPayload& intent,
+                                                       Digest* digest) {
   DataRequestPayload request;
   request.state_id = intent.state_id;
   request.state_generation = intent.state_generation;
@@ -361,7 +422,7 @@ Result<std::vector<std::byte>> ClusterAgent::pull_from_peer(const TransferIntent
   frame.header.worker_id = worker_id_;
   frame.header.worker_boot_id = worker_boot_id_;
   frame.payload = writer.data();
-  Status sent = connection.value()->send_frame(frame);
+  Status sent = connection.send_frame(frame);
   if (!sent) {
     return sent.error();
   }
@@ -374,7 +435,7 @@ Result<std::vector<std::byte>> ClusterAgent::pull_from_peer(const TransferIntent
   Sha256 hasher;
   bool reported_progress = false;
   for (;;) {
-    auto chunk_frame = connection.value()->receive_frame(config_.maximum_payload_bytes);
+    auto chunk_frame = connection.receive_frame(config_.maximum_payload_bytes);
     if (!chunk_frame) {
       return chunk_frame.error();
     }
@@ -389,7 +450,7 @@ Result<std::vector<std::byte>> ClusterAgent::pull_from_peer(const TransferIntent
     if (chunk.replica_id != intent.source_replica) {
       return make_error(ErrorCode::FRAME_CORRUPT, "data chunk names a different replica");
     }
-    if (chunk.bytes.empty() && chunk.last == 1U) {
+    if (chunk.bytes.empty() && chunk.last == 1U && !chunk.digest.valid()) {
       return make_error(ErrorCode::TRANSFER_FAILED,
                         "the source does not host the requested replica bytes");
     }
@@ -424,11 +485,11 @@ Result<std::vector<std::byte>> ClusterAgent::pull_from_peer(const TransferIntent
         return progress_sent.error();
       }
     }
-    if (chunk.last == 1U) {
-      break;
-    }
     if (bytes.size() > config_.maximum_payload_bytes) {
       return make_error(ErrorCode::FRAME_TOO_LARGE, "the transfer exceeded the payload bound");
+    }
+    if (chunk.last == 1U) {
+      break;
     }
   }
   if (intent.payload_bytes != 0U && bytes.size() != intent.payload_bytes) {
@@ -443,21 +504,39 @@ Result<std::vector<std::byte>> ClusterAgent::pull_from_peer(const TransferIntent
 }
 
 Result<Frame> ClusterAgent::await_acknowledgement(MessageType expected) {
-  constexpr int kMaxFrames = 8;
-  for (int attempt = 0; attempt < kMaxFrames; ++attempt) {
+  int unrelated = 0;
+  while (unrelated < kMaxUnrelatedFrames && deferred_frames_.size() < kMaxDeferredFrames) {
     auto frame = control_->receive_frame(config_.maximum_payload_bytes);
     if (!frame) {
       return frame.error();
     }
-    if (frame.value().header.message_type == expected) {
+    const MessageType type = frame.value().header.message_type;
+    if (type == expected) {
       return frame;
     }
-    if (frame.value().header.message_type == MessageType::SHUTDOWN) {
-      return make_error(ErrorCode::SHUTTING_DOWN, "the coordinator is shutting down");
+    if (type == MessageType::TRANSFER_INTENT || type == MessageType::HOST_STATE ||
+        type == MessageType::HEARTBEAT || type == MessageType::SHUTDOWN) {
+      // Work that arrives in between is done afterwards. Dropped here, an
+      // authorized transfer would stay in flight without anybody moving it.
+      deferred_frames_.push_back(std::move(frame.value()));
+      if (type == MessageType::SHUTDOWN) {
+        return make_error(ErrorCode::SHUTTING_DOWN, "the coordinator is shutting down");
+      }
+      continue;
     }
+    ++unrelated;
   }
   return make_error(ErrorCode::PROTOCOL_UNSUPPORTED,
                     "the expected acknowledgement did not arrive");
+}
+
+Result<Frame> ClusterAgent::next_control_frame() {
+  if (!deferred_frames_.empty()) {
+    Frame frame = std::move(deferred_frames_.front());
+    deferred_frames_.pop_front();
+    return frame;
+  }
+  return control_->receive_frame(config_.maximum_payload_bytes);
 }
 
 Result<void> ClusterAgent::handle_transfer_intent(const Frame& frame) {
@@ -578,7 +657,7 @@ Result<void> ClusterAgent::serve() {
   data_thread_ = 1;
   Result<void> outcome = Status{};
   for (;;) {
-    auto frame = control_->receive_frame(config_.maximum_payload_bytes);
+    auto frame = next_control_frame();
     if (!frame) {
       if (!stopping_) {
         set_error(error_mutex_, last_error_, frame.error().to_string());
@@ -675,6 +754,14 @@ void ClusterAgent::request_stop() {
     // The control loop owns the connection and may be blocked in a receive on
     // it: it is interrupted, not closed under that receive.
     control_->interrupt();
+  }
+  {
+    // The control loop may as well be blocked in the pull of a transfer whose
+    // source does not answer.
+    std::lock_guard<std::mutex> guard(thread_mutex_);
+    if (pull_connection_ != nullptr) {
+      pull_connection_->interrupt();
+    }
   }
   if (listener_ != nullptr) {
     listener_->close();

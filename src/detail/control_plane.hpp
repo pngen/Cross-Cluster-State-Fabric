@@ -11,8 +11,8 @@
 //   serialize snapshot -> write temporary file -> flush -> close
 //   -> atomically replace snapshot
 //   -> write empty journal -> flush -> close -> atomically replace journal
-// A crash between the two replacements re-applies journal records that are
-// already present in the snapshot; replay is idempotent, so the state converges.
+// A crash between the two replacements leaves a journal whose records the
+// snapshot already holds. They are recognized by their sequence and skipped.
 
 #ifndef CCSF_DETAIL_CONTROL_PLANE_HPP
 #define CCSF_DETAIL_CONTROL_PLANE_HPP
@@ -28,6 +28,7 @@
 #include "ccsf/result.hpp"
 #include "ccsf/snapshot.hpp"
 #include "detail/encoding.hpp"
+#include "detail/platform_io.hpp"
 
 namespace ccsf::detail {
 
@@ -39,6 +40,11 @@ inline constexpr std::size_t kSnapshotHeaderBytes = 32;
 inline constexpr std::size_t kJournalHeaderBytes = 12;
 inline constexpr std::size_t kRecordHeaderBytes = 12;
 inline constexpr std::size_t kMaxPayloadBytes = 512U * 1024U * 1024U;
+
+/// The highest identity that may be recorded. The next identity is minted above
+/// every recorded one, so an identity at the very end of the range would make
+/// the counter wrap around and hand out identities that are already in use.
+inline constexpr std::uint64_t kHighestIdentity = ~std::uint64_t{0} - (1ULL << 20U);
 
 /// Key identifying one state generation.
 struct StateKey {
@@ -143,6 +149,14 @@ struct ControlPlane {
 
   [[nodiscard]] std::size_t record_count() const noexcept;
 
+  /// Refuses effects that would leave more records than are ever loaded back,
+  /// or an identity after which none could be minted.
+  [[nodiscard]] Status admits(const std::vector<Effect>& effects,
+                              std::uint64_t maximum_records) const;
+
+  /// Moves the identity counter above every identity the records hold.
+  void restore_identity_counter() noexcept;
+
   /// Recomputes counters that are derived from live records.
   void recompute_derived_counters() noexcept;
 
@@ -180,7 +194,7 @@ struct JournalRecordImage {
 };
 
 /// Decodes one journal record payload. Returns false on corruption.
-bool decode_journal_record(ByteSpan payload, JournalRecordImage* record);
+bool decode_journal_record(ByteSpan payload, JournalRecordImage* record, Error* error = nullptr);
 
 struct JournalScanResult {
   std::vector<JournalRecordImage> records;
@@ -197,7 +211,11 @@ Result<JournalScanResult> scan_journal(ByteSpan image);
 /// Durable store rooted at one directory.
 class PersistenceStore {
  public:
+  /// Opens the store and owns it exclusively until it is destroyed.
   static Result<std::unique_ptr<PersistenceStore>> open(const std::string& directory);
+
+  /// Reads an existing control plane without owning or changing it.
+  static Result<ControlPlane> inspect(const std::string& directory, std::uint64_t max_records);
 
   [[nodiscard]] const std::string& directory() const noexcept { return directory_; }
   [[nodiscard]] std::string snapshot_path() const;
@@ -206,9 +224,15 @@ class PersistenceStore {
   /// Loads the durable control plane. Missing files yield an empty plane.
   Result<ControlPlane> load(std::uint64_t max_records) const;
 
-  /// Appends a journal record and flushes it to stable storage.
-  Status append(const std::vector<Effect>& effects, std::uint64_t sequence, Tick tick,
-                CoordinatorEpoch epoch);
+  /// Encodes a journal record. Refuses one that could not be read back: written
+  /// down, it would make the whole control plane unreadable.
+  static Result<std::vector<std::byte>> encode_checked(const std::vector<Effect>& effects,
+                                                       std::uint64_t sequence, Tick tick,
+                                                       CoordinatorEpoch epoch);
+
+  /// Appends a journal record and flushes it to stable storage. A record that
+  /// could not be written completely is cut off again.
+  Status append(ByteSpan record);
 
   /// Serializes a complete snapshot image (header + payload).
   static std::vector<std::byte> encode_snapshot(const ControlPlane& plane);
@@ -223,7 +247,15 @@ class PersistenceStore {
  private:
   explicit PersistenceStore(std::string directory) : directory_(std::move(directory)) {}
 
+  /// Replaces the journal with an empty one.
+  Status reset_journal();
+
   std::string directory_;
+  FileLock lock_;
+  /// The length up to which the journal holds complete records. Whatever lies
+  /// behind it was left by an append that failed, and is cut off before anything
+  /// may follow.
+  std::uint64_t complete_bytes_{0};
 };
 
 }  // namespace ccsf::detail

@@ -591,12 +591,19 @@ const StateGenerationRecord* FabricSnapshot::find_state(StateId state_id,
 }
 
 const StateGenerationRecord* FabricSnapshot::current_generation(StateId state_id) const {
+  const StateGenerationRecord* branch = nullptr;
   for (const StateGenerationRecord& record : states) {
-    if (record.state_id == state_id && record.is_current()) {
+    if (record.state_id != state_id || !record.is_current()) {
+      continue;
+    }
+    if (!record.branch) {
       return &record;
     }
+    if (branch == nullptr) {
+      branch = &record;
+    }
   }
-  return nullptr;
+  return branch;
 }
 
 const ClusterRecord* FabricSnapshot::find_cluster(ClusterId cluster_id) const {

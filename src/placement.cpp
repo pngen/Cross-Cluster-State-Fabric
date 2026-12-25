@@ -13,7 +13,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <iterator>
 #include <string>
+#include <vector>
 
 namespace ccsf {
 namespace {
@@ -42,10 +44,10 @@ std::int64_t normalize_cost(const CostValue& value) noexcept {
   if (!value.known()) {
     return 0;
   }
-  const std::int64_t magnitude = value.micro_units < 0 ? -value.micro_units : value.micro_units;
-  if (magnitude >= kCostCapMicro) {
+  if (value.micro_units >= kCostCapMicro || value.micro_units <= -kCostCapMicro) {
     return kFixedOne;
   }
+  const std::int64_t magnitude = value.micro_units < 0 ? -value.micro_units : value.micro_units;
   return (magnitude * kFixedOne) / kCostCapMicro;
 }
 
@@ -84,6 +86,14 @@ std::int64_t diversity_score(bool already_present, std::uint32_t present_count,
   return present_count >= required ? kFixedOne / 4 : 0;
 }
 
+/// Diversity counts places, not replicas: two replicas in one region are one region.
+template <class Id>
+std::uint32_t distinct_count(std::vector<Id> values) {
+  std::sort(values.begin(), values.end());
+  return static_cast<std::uint32_t>(
+      std::distance(values.begin(), std::unique(values.begin(), values.end())));
+}
+
 struct FactorInput {
   RankingFactor factor;
   bool unknown;
@@ -91,13 +101,11 @@ struct FactorInput {
   std::string evidence;
 };
 
-}  // namespace
-
-ConstraintOutcome evaluate_hard_constraints(const PlacementCandidate& candidate,
-                                            const PlacementRequest& request,
-                                            const StateGenerationRecord* state) {
+ConstraintOutcome apply_constraints(const PlacementCandidate& candidate,
+                                    const PlacementRequest& request,
+                                    const StateGenerationRecord* state,
+                                    const PlacementConstraints& constraints) {
   ConstraintOutcome outcome;
-  const PlacementConstraints& constraints = request.policy.constraints;
   const EligibilityRules& destination_rules = request.replication_policy.destination_rules;
 
   auto reject = [&outcome](const char* constraint, std::string detail, ErrorCode code) {
@@ -175,6 +183,13 @@ ConstraintOutcome evaluate_hard_constraints(const PlacementCandidate& candidate,
                         to_string(candidate.health),
                     ErrorCode::DESTINATION_INELIGIBLE);
     }
+  }
+  if (destination_rules.require_fresh_evidence &&
+      (!candidate.evidence.present || candidate.evidence.revalidation_required)) {
+    return reject("evidence_freshness",
+                  "cluster " + candidate.cluster_id.str() +
+                      " has no current evidence publication",
+                  ErrorCode::STALE_EVIDENCE);
   }
   if (constraints.required_health == ClusterHealthState::HEALTHY &&
       candidate.health != ClusterHealthState::HEALTHY) {
@@ -288,7 +303,7 @@ ConstraintOutcome evaluate_hard_constraints(const PlacementCandidate& candidate,
     }
   }
   if (constraints.minimum_cluster_diversity > 0U &&
-      static_cast<std::uint32_t>(request.current_clusters.size()) <
+      distinct_count(request.current_clusters) <
           constraints.minimum_cluster_diversity &&
       contains_cluster(request.current_clusters, candidate.cluster_id)) {
     return reject("cluster_diversity",
@@ -297,7 +312,7 @@ ConstraintOutcome evaluate_hard_constraints(const PlacementCandidate& candidate,
                   ErrorCode::DESTINATION_INELIGIBLE);
   }
   if (constraints.minimum_region_diversity > 0U &&
-      static_cast<std::uint32_t>(request.current_regions.size()) <
+      distinct_count(request.current_regions) <
           constraints.minimum_region_diversity &&
       contains_region(request.current_regions, candidate.region)) {
     return reject("region_diversity",
@@ -305,7 +320,7 @@ ConstraintOutcome evaluate_hard_constraints(const PlacementCandidate& candidate,
                   ErrorCode::DESTINATION_INELIGIBLE);
   }
   if (constraints.minimum_failure_domain_diversity > 0U &&
-      static_cast<std::uint32_t>(request.current_failure_domains.size()) <
+      distinct_count(request.current_failure_domains) <
           constraints.minimum_failure_domain_diversity &&
       contains_domain(request.current_failure_domains, candidate.failure_domain)) {
     return reject("failure_domain_diversity",
@@ -332,6 +347,21 @@ ConstraintOutcome evaluate_hard_constraints(const PlacementCandidate& candidate,
   outcome.constraint = "none";
   outcome.code = ErrorCode::OK;
   return outcome;
+}
+
+}  // namespace
+
+ConstraintOutcome evaluate_hard_constraints(const PlacementCandidate& candidate,
+                                            const PlacementRequest& request,
+                                            const StateGenerationRecord* state) {
+  ConstraintOutcome outcome =
+      apply_constraints(candidate, request, state, request.policy.constraints);
+  if (!outcome.accepted || state == nullptr) {
+    return outcome;
+  }
+  // The constraints a state carries bind as hard as the policy's: no policy can
+  // place a generation where its own registration forbids it.
+  return apply_constraints(candidate, request, state, state->placement_constraints);
 }
 
 RankedCandidate score_candidate(const PlacementCandidate& candidate,
@@ -387,6 +417,8 @@ RankedCandidate score_candidate(const PlacementCandidate& candidate,
   }
   {
     FactorInput input{RankingFactor::AVAILABLE_BANDWIDTH, false, 0, ""};
+    // No inbound rate is absent evidence, not a rate of zero.
+    input.unknown = candidate.capacity.inbound_bytes_per_tick == 0U;
     input.normalized = normalize_u64(candidate.capacity.inbound_bytes_per_tick,
                                      kBandwidthCapBytesPerTick);
     input.evidence = std::to_string(candidate.capacity.inbound_bytes_per_tick) +
@@ -395,6 +427,12 @@ RankedCandidate score_candidate(const PlacementCandidate& candidate,
   }
   {
     FactorInput input{RankingFactor::PREDICTED_TRANSFER_DURATION, false, 0, ""};
+    // Without a size and a rate nothing was predicted, and no prediction must
+    // not look like an instant transfer.
+    input.unknown = candidate.predicted_transfer_ticks == 0U &&
+                    (!candidate.transfer_bytes.known() ||
+                     (candidate.transfer_bytes.bytes != 0U &&
+                      candidate.capacity.inbound_bytes_per_tick == 0U));
     input.normalized = normalize_u64(candidate.predicted_transfer_ticks, kDurationCapTicks);
     input.evidence = std::to_string(candidate.predicted_transfer_ticks) + " ticks predicted";
     inputs.push_back(std::move(input));
@@ -451,13 +489,13 @@ RankedCandidate score_candidate(const PlacementCandidate& candidate,
     const bool domain_present =
         contains_domain(request.current_failure_domains, candidate.failure_domain);
     const std::int64_t cluster_score = diversity_score(
-        cluster_present, static_cast<std::uint32_t>(request.current_clusters.size()),
+        cluster_present, distinct_count(request.current_clusters),
         request.replication_policy.requirements.cluster_diversity);
     const std::int64_t region_score = diversity_score(
-        region_present, static_cast<std::uint32_t>(request.current_regions.size()),
+        region_present, distinct_count(request.current_regions),
         request.replication_policy.requirements.region_diversity);
     const std::int64_t domain_score = diversity_score(
-        domain_present, static_cast<std::uint32_t>(request.current_failure_domains.size()),
+        domain_present, distinct_count(request.current_failure_domains),
         request.replication_policy.requirements.failure_domain_diversity);
     input.normalized = std::min(std::min(cluster_score, region_score), domain_score);
     input.evidence = std::string("cluster ") + (cluster_present ? "present" : "new") +

@@ -6,12 +6,12 @@
 
 #include <cstdio>
 
-#if defined(_WIN32)
+#if defined(_MSC_VER)
 #include <crtdbg.h>
 #endif
 
 int main(int argc, char** argv) {
-#if defined(_WIN32)
+#if defined(_MSC_VER)
   // No crash dialogs, no abort windows: failures must surface as process exit
   // codes and stderr text so that automated validation never blocks on a modal
   // window.

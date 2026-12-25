@@ -119,8 +119,9 @@ prior current generation of the same lineage: the superseded generation becomes 
 
 Legal branching is explicit. A generation may declare `branch = true` together with the generation
 it branches from; only then may two generations of one lineage be current at once. Committing a
-non-branched generation while another non-branched generation of the same lineage is current is
-refused with `SPLIT_BRAIN_RISK`.
+non-branched generation older than the current one is refused with `STALE_STATE_GENERATION`, and a
+lineage that already has more than one current non-branched generation accepts no commit
+(`SPLIT_BRAIN_RISK`).
 
 ## Replica model
 
@@ -433,6 +434,8 @@ Suites:
 | `migration` | ownership handoff, source not retired before commit, stale completion fences, cancellation semantics |
 | `placement` | hard constraints dominate ranking, bit-identical repeated decisions, pessimistic UNKNOWN scoring, diversity floors, capacity gates |
 | `persistence` | durable reopen, journal-only reconstruction, durability before acknowledgement, corruption, truncation, trailing garbage, unknown version, truncated tail, conservative recovery |
+| `durability` | everything written can be read back: record bounds, identities, checkpoints, one owner, inspection without change |
+| `enforcement` | state constraints, source and evidence rules, reserved capacity, policy generations, operation bypass, retired and superseded authority |
 | `protocol`, `transport` | frame round trip, magic/version/type/checksum/size/truncation rejection, absurd length rejection, loopback exchange, peer close |
 | `splitbrain` | epoch, worker boot, replica/set/transfer generations, one current generation per lineage, cluster loss with preserved history |
 | `property` | seeded randomized sequences (12 sequences × 24 operations) with invariants checked after **every** operation, plus reproducibility of the canonical control plane |

@@ -21,6 +21,8 @@ set(CCSF_TEST_SOURCES
   test_property.cpp
   test_adversarial.cpp
   test_concurrency.cpp
+  test_durability.cpp
+  test_enforcement.cpp
   test_cuda.cpp
 )
 

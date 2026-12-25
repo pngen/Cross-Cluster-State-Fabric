@@ -21,12 +21,21 @@ const StateGenerationRecord* find_state(const detail::ControlPlane& plane, State
 
 const StateGenerationRecord* find_current_state(const detail::ControlPlane& plane,
                                                 StateId state_id) {
+  // The trunk is the current generation of a state. A branch that is current
+  // beside it answers only while there is no trunk generation.
+  const StateGenerationRecord* branch = nullptr;
   for (const auto& entry : plane.states) {
-    if (entry.second.state_id == state_id && entry.second.is_current()) {
+    if (entry.second.state_id != state_id || !entry.second.is_current()) {
+      continue;
+    }
+    if (!entry.second.branch) {
       return &entry.second;
     }
+    if (branch == nullptr) {
+      branch = &entry.second;
+    }
   }
-  return nullptr;
+  return branch;
 }
 
 const ReplicaSetRecord* find_replica_set(const detail::ControlPlane& plane, StateId state_id,
@@ -132,10 +141,22 @@ const ReplicaRecord* select_source_replica(const detail::ControlPlane& plane, St
                                            const ReplicationPolicyRecord* policy, Tick now) {
   const StateGenerationRecord* state = find_state(plane, state_id, generation);
   const ReplicaSetRecord* set = find_replica_set(plane, state_id, generation);
+  const auto permitted = [policy](ClusterId cluster) {
+    if (policy == nullptr) {
+      return true;
+    }
+    const EligibilityRules& rules = policy->source_rules;
+    const auto names = [cluster](const std::vector<ClusterId>& list) {
+      return std::find(list.begin(), list.end(), cluster) != list.end();
+    };
+    return !names(rules.denied_clusters) &&
+           (rules.allowed_clusters.empty() || names(rules.allowed_clusters));
+  };
   const ReplicaRecord* best = nullptr;
   for (const auto& entry : plane.replicas) {
     const ReplicaRecord& replica = entry.second;
-    if (replica.state_id != state_id || replica.state_generation != generation) {
+    if (replica.state_id != state_id || replica.state_generation != generation ||
+        !permitted(replica.location.cluster_id)) {
       continue;
     }
     AuthorityContext context;
@@ -173,11 +194,63 @@ bool operation_capacity_available(const detail::ControlPlane& plane, StateId sta
   std::uint32_t in_flight = 0;
   for (const auto& entry : plane.operations) {
     const OperationRecord& operation = entry.second;
-    if (operation.state_id == state_id && !operation.is_terminal()) {
+    if (operation.state_id == state_id && holds_reservation(operation, plane.logical_time)) {
       ++in_flight;
     }
   }
   return in_flight < maximum_in_flight;
+}
+
+bool holds_reservation(const OperationRecord& operation, Tick now) {
+  return !operation.is_terminal() &&
+         (operation.reservation_expires_at == 0U || now <= operation.reservation_expires_at);
+}
+
+std::string bounded_text(std::string text) {
+  if (text.size() <= kMaxFailureReasonLength) {
+    return text;
+  }
+  std::size_t length = kMaxFailureReasonLength;
+  while (length > 0U && (static_cast<unsigned char>(text[length]) & 0xC0U) == 0x80U) {
+    --length;  // do not cut a UTF-8 sequence in half
+  }
+  text.resize(length);
+  return text;
+}
+
+Status require_member_room(const detail::ControlPlane& plane, StateId state_id,
+                           StateGeneration generation) {
+  std::size_t members = 0;
+  for (const ReplicaRecord* replica : replicas_of_state(plane, state_id, generation)) {
+    members += replica->is_terminal() ? 0U : 1U;
+  }
+  if (members >= detail::kMaxDecodedMembers) {
+    return make_error(ErrorCode::RESOURCE_EXHAUSTED,
+                      "the replica set already names the maximum number of replicas");
+  }
+  return Status{};
+}
+
+void fail_operations_into(const MutationInputs& inputs, ClusterId cluster_id,
+                          ClusterIncarnationId incarnation, const std::string& reason,
+                          FabricCounters* counters) {
+  for (const auto& entry : inputs.plane.operations) {
+    const OperationRecord& operation = entry.second;
+    if (operation.is_terminal() || operation.destination_cluster != cluster_id ||
+        operation.destination_incarnation != incarnation) {
+      continue;
+    }
+    OperationRecord failed = operation;
+    failed.state = OperationState::FAILED;
+    failed.last_error = bounded_text(reason);
+    failed.last_epoch = inputs.plane.coordinator_epoch;
+    failed.updated_at = inputs.mutation.tick;
+    if (failed.journal.size() < kMaxOperationJournalEntries) {
+      failed.journal.push_back("failed: the destination cluster incarnation was fenced");
+    }
+    ++counters->operations_failed;
+    inputs.mutation.effects.push_back(detail::Effect::put_operation(failed));
+  }
 }
 
 detail::Effect bump_replica_set_effect(const detail::ControlPlane& plane, StateId state_id,
@@ -469,6 +542,13 @@ Result<StateGenerationRecord> Fabric::commit_state_generation(StateId state_id,
           if (!candidate.branch) {
             ++other_current_non_branch;
           }
+          if (!existing->branch && !candidate.branch && candidate.generation > generation) {
+            // A commit that arrives late must not take the state back.
+            return make_error(ErrorCode::STALE_STATE_GENERATION,
+                              "generation " + candidate.generation.str() +
+                                  " is already current and supersedes generation " +
+                                  generation.str());
+          }
           if (!existing->branch) {
             superseded.push_back(candidate);
           }
@@ -630,7 +710,6 @@ Result<ClusterRecord> Fabric::register_cluster(const ClusterRegistration& regist
 
         ClusterRecord record;
         bool reincarnated = false;
-        ClusterIncarnationId previous_incarnation;
         if (existing == nullptr) {
           record = ClusterRecord{};
           record.cluster_id = registration.cluster_id;
@@ -646,10 +725,15 @@ Result<ClusterRecord> Fabric::register_cluster(const ClusterRegistration& regist
           ++counters.clusters_registered;
         } else {
           record = *existing;
-          previous_incarnation = existing->incarnation;
           reincarnated = registration.force_reincarnation ||
                          (existing->worker_boot_id.valid() && registration.worker_boot_id.valid() &&
                           existing->worker_boot_id != registration.worker_boot_id);
+          if (!reincarnated && existing->lifecycle == ClusterLifecycle::RETIRED) {
+            return make_error(ErrorCode::STALE_CLUSTER_INCARNATION,
+                              "cluster incarnation " + existing->incarnation.str() +
+                                  " was retired; only a new worker boot can register the "
+                                  "cluster again");
+          }
           if (reincarnated) {
             record.incarnation = ClusterIncarnationId::from_value(next++);
             record.incarnation_started_at = inputs.mutation.tick;
@@ -698,8 +782,9 @@ Result<ClusterRecord> Fabric::register_cluster(const ClusterRegistration& regist
         record.last_evidence_epoch = inputs.plane.coordinator_epoch;
 
         inputs.mutation.effects.push_back(detail::Effect::put_cluster(record));
-
         if (reincarnated) {
+          fail_operations_into(inputs, existing->cluster_id, existing->incarnation,
+                               "the destination cluster was reincarnated", &counters);
           for (const auto& entry : inputs.plane.replicas) {
             const ReplicaRecord& replica = entry.second;
             if (replica.location.cluster_id != record.cluster_id || replica.is_terminal()) {
@@ -833,7 +918,8 @@ Result<ClusterRecord> Fabric::mark_cluster_unreachable(ClusterId cluster_id,
 
         FabricCounters counters = inputs.plane.counters;
         inputs.mutation.effects.push_back(detail::Effect::put_cluster(record));
-
+        fail_operations_into(inputs, cluster_id, incarnation,
+                             "the destination cluster is unreachable: " + reason, &counters);
         for (const auto& entry : inputs.plane.replicas) {
           const ReplicaRecord& replica = entry.second;
           if (replica.location.cluster_id != cluster_id ||
@@ -849,8 +935,8 @@ Result<ClusterRecord> Fabric::mark_cluster_unreachable(ClusterId cluster_id,
               revised.lifecycle == ReplicaLifecycle::DEGRADED) {
             revised.lifecycle = ReplicaLifecycle::STALE;
           }
-          revised.last_error = "cluster incarnation " + incarnation.str() + " is unreachable: " +
-                               reason;
+          revised.last_error = bounded_text("cluster incarnation " + incarnation.str() +
+                                            " is unreachable: " + reason);
           revised.updated_at = inputs.mutation.tick;
           ++counters.replicas_fenced;
           inputs.mutation.effects.push_back(detail::Effect::put_replica(revised));
@@ -894,6 +980,8 @@ Result<ClusterRecord> Fabric::retire_cluster(ClusterId cluster_id,
         FabricCounters counters = inputs.plane.counters;
         ++counters.cluster_incarnations_fenced;
         inputs.mutation.effects.push_back(detail::Effect::put_cluster(record));
+        fail_operations_into(inputs, cluster_id, incarnation,
+                             "the destination cluster was retired", &counters);
 
         for (const auto& entry : inputs.plane.replicas) {
           const ReplicaRecord& replica = entry.second;
@@ -968,6 +1056,12 @@ Result<CompatibilityRecord> Fabric::publish_compatibility(const CompatibilityRec
             return make_error(ErrorCode::STALE_EVIDENCE,
                               "a newer compatibility generation is already published");
           }
+          if (existing->second.generation == stored.generation &&
+              existing->second.descriptor != stored.descriptor) {
+            return make_error(ErrorCode::DUPLICATE_CONFLICT,
+                              "that compatibility generation is already published with other "
+                              "content");
+          }
         }
         stored.published_at = inputs.mutation.tick;
         inputs.mutation.effects.push_back(detail::Effect::put_compatibility(stored));
@@ -1003,6 +1097,19 @@ Result<PlacementPolicyRecord> Fabric::publish_placement_policy(
             return make_error(ErrorCode::STALE_EVIDENCE,
                               "a newer placement policy generation is already published");
           }
+          if (existing->second.generation == stored.generation) {
+            // A generation names one content. Operations are checked against the
+            // generation they were authorized under, so other content under the
+            // same generation would change the policy behind them.
+            stored.updated_at = existing->second.updated_at;
+            if (existing->second.fingerprint() != stored.fingerprint()) {
+              return make_error(ErrorCode::DUPLICATE_CONFLICT,
+                                "that placement policy generation is already published with other "
+                                "content");
+            }
+            *out = existing->second;
+            return Status{};
+          }
         }
         stored.updated_at = inputs.mutation.tick;
         inputs.mutation.effects.push_back(detail::Effect::put_placement_policy(stored));
@@ -1031,6 +1138,19 @@ Result<ReplicationPolicyRecord> Fabric::publish_replication_policy(
           if (existing->second.generation > stored.generation) {
             return make_error(ErrorCode::STALE_EVIDENCE,
                               "a newer replication policy generation is already published");
+          }
+          if (existing->second.generation == stored.generation) {
+            // A generation names one content. Operations are checked against the
+            // generation they were authorized under, so other content under the
+            // same generation would change the policy behind them.
+            stored.updated_at = existing->second.updated_at;
+            if (existing->second.fingerprint() != stored.fingerprint()) {
+              return make_error(ErrorCode::DUPLICATE_CONFLICT,
+                                "that replication policy generation is already published with other "
+                                "content");
+            }
+            *out = existing->second;
+            return Status{};
           }
         }
         stored.updated_at = inputs.mutation.tick;

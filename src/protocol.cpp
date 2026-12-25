@@ -4,7 +4,9 @@
 
 #include "ccsf/protocol.hpp"
 
+#include <algorithm>
 #include <array>
+#include <string_view>
 #include <utility>
 
 #include "ccsf/crc32c.hpp"
@@ -78,6 +80,17 @@ bool decode_id(ByteReader& reader, StrongId<Tag>* out) {
   }
   *out = StrongId<Tag>::from_value(raw);
   return true;
+}
+
+/// Shortens free text to what the receiver accepts. A detail above that bound
+/// would make the whole message undecodable, and what it reports with it.
+std::string_view bounded_detail(const std::string& text) {
+  std::size_t length = std::min(text.size(), kMaxDetailLength);
+  while (length < text.size() && length > 0U &&
+         (static_cast<unsigned char>(text[length]) & 0xC0U) == 0x80U) {
+    --length;
+  }
+  return std::string_view(text).substr(0, length);
 }
 
 }  // namespace
@@ -329,7 +342,7 @@ void encode(ByteWriter& writer, const HelloAckPayload& value) {
   encode_id(writer, value.coordinator_id);
   encode_id(writer, value.coordinator_epoch);
   writer.u32(value.accepted);
-  writer.str(value.detail);
+  writer.str(bounded_detail(value.detail));
 }
 
 bool decode(ByteReader& reader, HelloAckPayload* value) {
@@ -492,7 +505,7 @@ void encode(ByteWriter& writer, const TransferReportPayload& value) {
                       value.measured_digest.bytes.size()));
   writer.u32(value.completed);
   writer.u32(value.failed);
-  writer.str(value.detail);
+  writer.str(bounded_detail(value.detail));
 }
 
 bool decode(ByteReader& reader, TransferReportPayload* value) {
@@ -534,7 +547,7 @@ void encode(ByteWriter& writer, const VerifyReportPayload& value) {
   writer.u32(value.compatibility_verified);
   writer.u64(value.verified_bytes);
   writer.u32(value.durability);
-  writer.str(value.detail);
+  writer.str(bounded_detail(value.detail));
 }
 
 bool decode(ByteReader& reader, VerifyReportPayload* value) {
@@ -633,8 +646,8 @@ bool decode(ByteReader& reader, HostStatePayload* value, std::size_t max_bytes) 
 void encode(ByteWriter& writer, const SimplePayload& value) {
   writer.u32(value.ok);
   writer.u16(static_cast<std::uint16_t>(value.code));
-  writer.str(value.detail);
-  writer.str(value.extra);
+  writer.str(bounded_detail(value.detail));
+  writer.str(bounded_detail(value.extra));
 }
 
 bool decode(ByteReader& reader, SimplePayload* value) {

@@ -95,6 +95,44 @@ Status guard_operation(const detail::ControlPlane& plane, const ReplicaRecord& r
   return Status{};
 }
 
+/// Refuses to make a replica authoritative past the operation that owns it. An
+/// operation is committed against the generations it was authorized under; a
+/// direct commit of its destination would leave all of them unchecked. Recovery
+/// leaves an operation without a known outcome behind: its destination is
+/// committed directly, after it has been revalidated.
+Status require_no_owning_operation(const detail::ControlPlane& plane,
+                                   const ReplicaRecord& replica) {
+  const OperationRecord* operation = find_operation(plane, owning_operation(plane, replica));
+  if (operation != nullptr && !operation->is_terminal() &&
+      operation->state != OperationState::OUTCOME_UNKNOWN) {
+    return make_error(ErrorCode::POLICY_VIOLATION,
+                      "replica " + replica.replica_id.str() + " is the destination of operation " +
+                          operation->operation_id.str() + " and is committed through it");
+  }
+  return Status{};
+}
+
+/// Ends the operation that owns a replica which can no longer become its
+/// destination. Left in flight it would hold its reservation for ever.
+void fail_owning_operation(const MutationInputs& inputs, const ReplicaRecord& replica,
+                           const std::string& reason, FabricCounters* counters) {
+  const OperationRecord* operation =
+      find_operation(inputs.plane, owning_operation(inputs.plane, replica));
+  if (operation == nullptr || operation->is_terminal()) {
+    return;
+  }
+  OperationRecord failed = *operation;
+  failed.state = OperationState::FAILED;
+  failed.last_error = bounded_text(reason);
+  failed.last_epoch = inputs.plane.coordinator_epoch;
+  failed.updated_at = inputs.mutation.tick;
+  if (failed.journal.size() < kMaxOperationJournalEntries) {
+    failed.journal.push_back(bounded_text("failed: " + reason));
+  }
+  ++counters->operations_failed;
+  inputs.mutation.effects.push_back(detail::Effect::put_operation(failed));
+}
+
 Status require_state(const detail::ControlPlane& plane, StateId state_id,
                      StateGeneration generation, const StateGenerationRecord** out) {
   const StateGenerationRecord* state = find_state(plane, state_id, generation);
@@ -148,6 +186,13 @@ Result<ReplicaRecord> Fabric::register_replica(const ReplicaRegistration& regist
           return make_error(ErrorCode::STALE_CLUSTER_INCARNATION,
                             "the requested cluster incarnation is not the live incarnation");
         }
+        if (registration.worker_boot_id.valid() && cluster->worker_boot_id.valid() &&
+            registration.worker_boot_id != cluster->worker_boot_id) {
+          return make_error(ErrorCode::STALE_WORKER,
+                            "the registration names worker boot " +
+                                registration.worker_boot_id.str() +
+                                " but the live worker boot is " + cluster->worker_boot_id.str());
+        }
         if (const ReplicaRecord* existing = find_replica(inputs.plane, registration.replica_id);
             existing != nullptr) {
           if (existing->state_id == registration.state_id &&
@@ -159,6 +204,9 @@ Result<ReplicaRecord> Fabric::register_replica(const ReplicaRegistration& regist
           return make_error(ErrorCode::DUPLICATE_CONFLICT,
                             "a replica with that identity already exists");
         }
+
+        CCSF_TRY(require_member_room(inputs.plane, registration.state_id,
+                                     registration.state_generation));
 
         std::uint64_t next = inputs.plane.next_id;
         ReplicaRecord record;
@@ -293,7 +341,7 @@ Result<ReplicaRecord> Fabric::record_transfer_progress(const TransferProgress& p
           revised.authority = ReplicaAuthorityState::NONE;
           revised.counts_toward_factor = false;
           revised.availability = ReplicaAvailabilityState::ABSENT;
-          revised.last_error = progress.failure_reason;
+          revised.last_error = bounded_text(progress.failure_reason);
           ++counters.operations_failed;
           ++counters.replicas_abandoned;
           // The operation that owns the abandoned destination ends with it, also
@@ -303,11 +351,12 @@ Result<ReplicaRecord> Fabric::record_transfer_progress(const TransferProgress& p
               operation != nullptr && !operation->is_terminal()) {
             OperationRecord updated = *operation;
             updated.state = OperationState::FAILED;
-            updated.last_error = progress.failure_reason;
+            updated.last_error = bounded_text(progress.failure_reason);
             updated.last_epoch = inputs.plane.coordinator_epoch;
             updated.updated_at = inputs.mutation.tick;
             if (updated.journal.size() < kMaxOperationJournalEntries) {
-              updated.journal.push_back("transfer failed: " + progress.failure_reason);
+              updated.journal.push_back(
+                  bounded_text("transfer failed: " + progress.failure_reason));
             }
             inputs.mutation.effects.push_back(detail::Effect::put_operation(updated));
           }
@@ -408,6 +457,7 @@ Result<ReplicaRecord> Fabric::record_transfer_completion(const TransferCompletio
           revised.availability = ReplicaAvailabilityState::PRESENT;
           revised.last_error = "measured digest does not match the state content digest";
           ++counters.integrity_failures;
+          fail_owning_operation(inputs, replica, revised.last_error, &counters);
           inputs.mutation.effects.push_back(detail::Effect::put_replica(revised));
           inputs.mutation.effects.push_back(bump_replica_set_effect(inputs.plane, revised.state_id,
                                                      revised.state_generation, inputs.mutation.tick,
@@ -482,12 +532,18 @@ Result<ReplicaRecord> Fabric::verify_replica(const ReplicaVerification& verifica
         revised.measured_digest = verification.measured_digest;
 
         auto persist_and_fail = [&](ErrorCode code, std::string message) -> Status {
-          advance_operation(inputs, owner, verification.operation_generation,
-                            OperationState::FAILED, message.c_str());
+          fail_owning_operation(inputs, replica, message, &counters);
+          // A committed member that fails its verification leaves the replica
+          // set, which fences every operation authorized against the old set.
+          const bool left_the_set = replica_counts_toward_replication_factor(replica);
+          if (left_the_set) {
+            revised.authority = ReplicaAuthorityState::FENCED;
+            revised.counts_toward_factor = false;
+          }
           inputs.mutation.effects.push_back(detail::Effect::put_replica(revised));
           inputs.mutation.effects.push_back(bump_replica_set_effect(
               inputs.plane, revised.state_id, revised.state_generation, inputs.mutation.tick,
-              inputs.plane.coordinator_epoch));
+              inputs.plane.coordinator_epoch, left_the_set));
           inputs.mutation.effects.push_back(detail::Effect::put_counters(counters));
           inputs.mutation.effects.push_back(detail::Effect::set_next_id(next));
           *out = revised;
@@ -752,15 +808,12 @@ Result<ReplicaRecord> Fabric::commit_replica(const ReplicaCommit& commit) {
                             "the replica requires revalidation before it can be committed");
         }
 
+        OperationId owner;
+        CCSF_TRY(guard_operation(inputs.plane, *existing, commit.operation_id, &owner));
+        CCSF_TRY(require_no_owning_operation(inputs.plane, *existing));
         const ReplicationPolicyRecord* policy =
             resolve_replication_policy(inputs.plane, inputs.config, ReplicationPolicyId{});
-        const std::uint32_t maximum =
-            policy != nullptr ? policy->retention.maximum_replicas_per_state : 8U;
-        if (detail::rebuild_replica_set(inputs.plane, *set).authoritative_count >= maximum) {
-          return make_error(ErrorCode::OVER_REPLICATED,
-                            "the replica set already holds the maximum permitted authoritative "
-                            "replicas");
-        }
+        const std::uint32_t maximum = maximum_authoritative_replicas(policy, *set);
 
         FabricCounters counters = inputs.plane.counters;
         ++counters.replicas_committed;
@@ -769,8 +822,31 @@ Result<ReplicaRecord> Fabric::commit_replica(const ReplicaCommit& commit) {
         CCSF_TRY(plan_authoritative_commit(inputs, *existing, *state, *set, commit.commit_id,
                                            commit.make_authoritative_owner, false, &revised,
                                            &ownership_written));
+        if (detail::rebuild_replica_set(inputs.plane, *set).authoritative_count >= maximum) {
+          return make_error(ErrorCode::OVER_REPLICATED,
+                            "the replica set already holds the maximum permitted authoritative "
+                            "replicas");
+        }
         if (ownership_written) {
           ++counters.ownership_transfers;
+        }
+        if (const OperationRecord* operation = find_operation(inputs.plane, owner);
+            operation != nullptr && !operation->is_terminal()) {
+          // The outcome that recovery could not know is known now.
+          OperationRecord settled = *operation;
+          settled.state = OperationState::COMPLETE;
+          settled.commit_id = commit.commit_id;
+          settled.destination_verified = true;
+          settled.destination_committed = true;
+          settled.recovery_required = false;
+          settled.committed_replica_set_generation = revised.replica_set_generation;
+          settled.last_epoch = inputs.plane.coordinator_epoch;
+          settled.updated_at = inputs.mutation.tick;
+          if (settled.journal.size() < kMaxOperationJournalEntries) {
+            settled.journal.push_back("destination committed after its revalidation");
+          }
+          ++counters.operations_committed;
+          inputs.mutation.effects.push_back(detail::Effect::put_operation(settled));
         }
         inputs.mutation.effects.push_back(detail::Effect::put_counters(counters));
         *out = revised;
@@ -788,12 +864,22 @@ Result<ReplicaRecord> Fabric::retire_replica(const ReplicaTransition& transition
                                transition.expected_coordinator_epoch, &replica));
         const OwnershipRecord* ownership =
             find_ownership(inputs.plane, replica.state_id, replica.state_generation);
+        FabricCounters counters = inputs.plane.counters;
         if (ownership != nullptr && ownership->active &&
             ownership->owner_replica == replica.replica_id) {
-          return make_error(ErrorCode::AUTHORITY_NOT_ESTABLISHED,
-                            "the authoritative owner must be handed over before it is retired");
+          const StateGenerationRecord* state =
+              find_state(inputs.plane, replica.state_id, replica.state_generation);
+          if (state == nullptr || requires_single_authoritative_owner(state->consistency)) {
+            return make_error(ErrorCode::AUTHORITY_NOT_ESTABLISHED,
+                              "the authoritative owner must be handed over before it is retired");
+          }
+          // State that needs no owner has one only because a migration recorded
+          // it. There is nobody to hand it to, so it ends with the replica.
+          OwnershipRecord ended = *ownership;
+          ended.active = false;
+          inputs.mutation.effects.push_back(detail::Effect::put_ownership(ended));
         }
-        FabricCounters counters = inputs.plane.counters;
+        fail_owning_operation(inputs, replica, "the destination replica was retired", &counters);
         ReplicaRecord revised = replica;
         revised.lifecycle = ReplicaLifecycle::RETIRED;
         revised.authority = ReplicaAuthorityState::HISTORICAL;
@@ -801,7 +887,7 @@ Result<ReplicaRecord> Fabric::retire_replica(const ReplicaTransition& transition
         revised.availability = ReplicaAvailabilityState::ABSENT;
         revised.last_epoch = inputs.plane.coordinator_epoch;
         revised.updated_at = inputs.mutation.tick;
-        revised.last_error = transition.reason;
+        revised.last_error = bounded_text(transition.reason);
         ++counters.replicas_retired;
         inputs.mutation.effects.push_back(detail::Effect::put_replica(revised));
         inputs.mutation.effects.push_back(bump_replica_set_effect(inputs.plane, revised.state_id,
@@ -828,8 +914,10 @@ Result<ReplicaRecord> Fabric::quarantine_replica(const ReplicaTransition& transi
         revised.counts_toward_factor = false;
         revised.last_epoch = inputs.plane.coordinator_epoch;
         revised.updated_at = inputs.mutation.tick;
-        revised.last_error = transition.reason;
+        revised.last_error = bounded_text(transition.reason);
         ++counters.replicas_quarantined;
+        fail_owning_operation(inputs, replica, "the destination replica was quarantined",
+                              &counters);
         inputs.mutation.effects.push_back(detail::Effect::put_replica(revised));
         inputs.mutation.effects.push_back(bump_replica_set_effect(inputs.plane, revised.state_id,
                                                    revised.state_generation, inputs.mutation.tick,
@@ -917,6 +1005,11 @@ Result<ReplicaRecord> Fabric::revalidate_replica(const ReplicaTransition& transi
                             "the replica belongs to a superseded state generation and cannot "
                             "be revalidated into authority");
         }
+        if (replica.compatibility == ReplicaCompatibilityState::INCOMPATIBLE) {
+          return make_error(ErrorCode::INCOMPATIBLE,
+                            "the replica was found incompatible with the state requirement and "
+                            "cannot be revalidated into authority");
+        }
         if (replica.compatibility != ReplicaCompatibilityState::COMPATIBLE) {
           const CompatibilityRequirement requirement{state->compatibility_id,
                                                      state->compatibility_generation,
@@ -927,6 +1020,11 @@ Result<ReplicaRecord> Fabric::revalidate_replica(const ReplicaTransition& transi
             return make_error(ErrorCode::COMPATIBILITY_UNKNOWN,
                               "compatibility evidence is not current for this cluster");
           }
+          replica.compatibility = ReplicaCompatibilityState::COMPATIBLE;
+          replica.compatibility_descriptor = built;
+          replica.compatibility_generation = requirement.generation;
+          replica.evidence.compatibility_evidence_present = true;
+          replica.evidence.compatibility_generation = requirement.generation;
         }
 
         const bool was_committed = replica.commit_recorded;
@@ -1065,9 +1163,34 @@ void advance_operation(const MutationInputs& inputs, OperationId operation_id,
     updated.destination_verified = true;
   }
   if (updated.journal.size() < kMaxOperationJournalEntries) {
-    updated.journal.push_back(note);
+    updated.journal.push_back(bounded_text(note));
   }
   inputs.mutation.effects.push_back(detail::Effect::put_operation(updated));
+}
+
+std::uint32_t maximum_authoritative_replicas(const ReplicationPolicyRecord* policy,
+                                             const ReplicaSetRecord& set) {
+  const std::uint32_t retained =
+      policy != nullptr ? policy->retention.maximum_replicas_per_state : 8U;
+  return set.requirements.maximum_replicas == 0U
+             ? retained
+             : std::min(retained, set.requirements.maximum_replicas);
+}
+
+bool meets_durability(ReplicaDurabilityState established, DurabilityClass floor) {
+  switch (floor) {
+    case DurabilityClass::UNKNOWN: return true;
+    case DurabilityClass::VOLATILE: return established >= ReplicaDurabilityState::VOLATILE;
+    case DurabilityClass::EPHEMERAL:
+    case DurabilityClass::STANDARD: return established >= ReplicaDurabilityState::STANDARD;
+    case DurabilityClass::DURABLE: return established >= ReplicaDurabilityState::DURABLE;
+    case DurabilityClass::ARCHIVAL: return established >= ReplicaDurabilityState::ARCHIVAL;
+  }
+  return false;
+}
+
+Status require_direct_commit(const detail::ControlPlane& plane, const ReplicaRecord& replica) {
+  return require_no_owning_operation(plane, replica);
 }
 
 Status plan_authoritative_commit(const MutationInputs& inputs, const ReplicaRecord& target,
@@ -1081,6 +1204,15 @@ Status plan_authoritative_commit(const MutationInputs& inputs, const ReplicaReco
     return make_error(ErrorCode::POLICY_VIOLATION,
                       "state consistency mode " + std::string(to_string(state.consistency)) +
                           " requires an explicit authoritative owner commit");
+  }
+
+  const DurabilityClass floor = std::max(set.requirements.minimum_durability,
+                                         state.placement_constraints.minimum_durability);
+  if (floor != DurabilityClass::UNKNOWN && !meets_durability(target.durability, floor)) {
+    return make_error(ErrorCode::DESTINATION_INELIGIBLE,
+                      std::string("the replica established durability ") +
+                          to_string(target.durability) + " but the state requires " +
+                          to_string(floor));
   }
 
   ReplicaRecord revised = target;
@@ -1107,7 +1239,9 @@ Status plan_authoritative_commit(const MutationInputs& inputs, const ReplicaReco
                           "generation");
       }
       const ReplicaRecord* previous = find_replica(inputs.plane, ownership->owner_replica);
-      if (previous != nullptr && !previous->is_terminal()) {
+      if (previous != nullptr && !previous->is_terminal() &&
+          previous->authority == ReplicaAuthorityState::AUTHORITATIVE_OWNER) {
+        // An owner that was fenced in the meantime stays fenced.
         ReplicaRecord demoted = *previous;
         demoted.authority = ReplicaAuthorityState::AUTHORITATIVE_FOR_REUSE;
         demoted.last_epoch = inputs.plane.coordinator_epoch;

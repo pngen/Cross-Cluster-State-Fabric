@@ -91,7 +91,8 @@ class TcpListener {
                                                    int backlog = 16);
 
   /// Blocks until a peer connects. Returns TRANSPORT_CLOSED once the listener
-  /// has been closed, so a shutdown loop terminates naturally.
+  /// has been closed, so a shutdown loop terminates naturally. TRANSPORT_IO is a
+  /// failure of this one call: the listener is still open and may be used again.
   Result<std::unique_ptr<TcpConnection>> accept();
 
   void close();

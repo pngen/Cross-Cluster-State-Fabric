@@ -24,6 +24,7 @@
 #define CCSF_DETAIL_FABRIC_IMPL_HPP
 
 #include <memory>
+#include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <vector>
@@ -91,6 +92,26 @@ const ReplicaRecord* select_source_replica(const detail::ControlPlane& plane, St
 bool operation_capacity_available(const detail::ControlPlane& plane, StateId state_id,
                                   std::uint32_t maximum_in_flight);
 
+/// True while the operation holds its in-flight slot and its share of the
+/// destination's capacity: it is not terminal and its reservation has not expired.
+bool holds_reservation(const OperationRecord& operation, Tick now);
+
+/// Shortens free text to what a record may hold. A longer text would be written
+/// but never read back.
+std::string bounded_text(std::string text);
+
+/// Refuses another replica of a state generation once its replica set holds as
+/// many members as a replica set record may name.
+Status require_member_room(const detail::ControlPlane& plane, StateId state_id,
+                           StateGeneration generation);
+
+/// Ends every operation that writes into the given cluster incarnation. Nothing
+/// can report on those transfers any more, so left in flight they would hold
+/// their reservations for ever.
+void fail_operations_into(const MutationInputs& inputs, ClusterId cluster_id,
+                          ClusterIncarnationId incarnation, const std::string& reason,
+                          FabricCounters* counters);
+
 /// Writes a replica set record and stamps it with the current epoch. The
 /// generation is advanced only when the authoritative membership actually
 /// changed; staging, transfer progress and verification never fence a pending
@@ -115,6 +136,18 @@ Status authorize_transaction(const MutationInputs& inputs, StateId state_id,
 void advance_operation(const MutationInputs& inputs, OperationId operation_id,
                        OperationGeneration generation, OperationState next, const char* note);
 
+/// The most authoritative replicas a generation may have: the lower of what the
+/// policy retains and what the state itself permits.
+std::uint32_t maximum_authoritative_replicas(const ReplicationPolicyRecord* policy,
+                                             const ReplicaSetRecord& set);
+
+/// True when a replica has established at least the given durability class.
+bool meets_durability(ReplicaDurabilityState established, DurabilityClass floor);
+
+/// Refuses a replica that is the destination of an operation in flight: it
+/// becomes authoritative through that operation and in no other way.
+Status require_direct_commit(const detail::ControlPlane& plane, const ReplicaRecord& replica);
+
 /// Plans the authoritative commit of one replica: verification gates have
 /// already passed, this establishes authority, replica-set membership and (when
 /// requested) single-writer ownership. Effects are appended to the mutation.
@@ -138,6 +171,9 @@ class Fabric::Impl {
   Result<Response> mutate(Fn&& fn) {
     FabricMutation mutation;
     Response response{};
+    if (config_.read_only) {
+      return Error(ErrorCode::NOT_SUPPORTED, "the runtime was opened for inspection only");
+    }
     std::unique_lock<std::mutex> commit_guard(commit_mutex_);
     {
       std::unique_lock<std::shared_mutex> guard(mutex_);
@@ -194,6 +230,11 @@ class Fabric::Impl {
   std::unique_ptr<detail::PersistenceStore> store_;
   Status pending_status_;
   bool shutting_down_{false};
+  /// Set once the state was written down after the last mutation was refused.
+  bool saved_at_shutdown_{false};
+  /// Set while memory holds a mutation the journal does not: nothing may be
+  /// appended behind that gap before a checkpoint has closed it.
+  bool journal_gap_{false};
   bool recovered_from_durable_{false};
   std::uint64_t journal_since_checkpoint_{0};
 };

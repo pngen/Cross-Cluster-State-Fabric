@@ -4,13 +4,17 @@
 //
 // The CLI never implements its own control logic. Online it talks to a running
 // coordinator over the same typed control plane a controller uses; offline it
-// opens the durable control plane through the public library API and answers
-// the same queries. Mutating commands are refused offline.
+// opens the durable control plane read-only through the public library API and
+// answers the same queries. Nothing it does offline changes that control plane.
 
+#include <algorithm>
+#include <charconv>
+#include <cstdint>
 #include <cstdio>
-#include <cstdlib>
+#include <limits>
 #include <memory>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "ccsf/coordinator.hpp"
@@ -54,18 +58,36 @@ std::string join(const std::vector<std::string>& values, std::size_t from) {
   return text;
 }
 
-std::uint64_t parse_u64(const std::string& text) {
-  return std::strtoull(text.c_str(), nullptr, 10);
+/// Reads a whole decimal number. A value cut short or replaced by zero would
+/// answer for an identity nobody asked about.
+bool parse_u64(const std::string& text, std::uint64_t* out,
+               std::uint64_t maximum = std::numeric_limits<std::uint64_t>::max()) {
+  const char* last = text.data() + text.size();
+  const auto converted = std::from_chars(text.data(), last, *out, 10);
+  return converted.ec == std::errc{} && converted.ptr == last && *out <= maximum;
 }
+
+/// A command with the numbers it needs and accepts.
+struct Command {
+  const char* name;
+  std::size_t required;
+  std::size_t accepted;
+};
+
+constexpr Command kCommands[] = {
+    {"status", 0, 0},     {"clusters", 0, 0},         {"states", 0, 0},
+    {"state", 1, 2},      {"replicas", 2, 2},         {"replica", 1, 1},
+    {"reuse", 3, 3},      {"reconcile", 2, 2},        {"plan-replication", 2, 2},
+    {"operations", 0, 0}, {"operation", 1, 1},        {"snapshot-info", 0, 0},
+};
 
 /// Offline reader: everything goes through the public library API.
 class OfflineReader {
  public:
   explicit OfflineReader(const std::string& directory) {
     FabricConfig config;
-    config.coordinator_id = CoordinatorId::from_value(1);
     config.persistence_directory = directory;
-    config.require_durable_commits = true;
+    config.read_only = true;
     auto opened = Fabric::open(config);
     if (!opened) {
       error_ = opened.error().to_string();
@@ -150,17 +172,42 @@ int main(int argc, char** argv) {
     return 2;
   }
   const std::string command = rest.front();
+  const Command* known = std::find_if(std::begin(kCommands), std::end(kCommands),
+                                      [&command](const Command& entry) {
+                                        return command == entry.name;
+                                      });
+  if (known == std::end(kCommands)) {
+    std::fprintf(stderr, "unknown command: %s\n", command.c_str());
+    std::fprintf(stderr, "arguments: %s\n", join(rest, 0).c_str());
+    usage();
+    return 2;
+  }
+  std::vector<std::uint64_t> numbers;
+  for (std::size_t index = 1; index < rest.size(); ++index) {
+    std::uint64_t number = 0;
+    if (!parse_u64(rest[index], &number)) {
+      std::fprintf(stderr, "error: '%s' is not a number\n", rest[index].c_str());
+      return 2;
+    }
+    numbers.push_back(number);
+  }
+  if (numbers.size() < known->required || numbers.size() > known->accepted) {
+    usage();
+    return 2;
+  }
 
   std::unique_ptr<CoordinatorClient> client;
   std::unique_ptr<OfflineReader> offline;
   if (persistence.empty()) {
     const std::size_t separator = connect.find(':');
     const std::string host = separator == std::string::npos ? connect : connect.substr(0, separator);
-    const std::uint16_t port = static_cast<std::uint16_t>(
-        std::strtoul((separator == std::string::npos ? "7700" : connect.substr(separator + 1U))
-                         .c_str(),
-                     nullptr, 10));
-    auto connected = CoordinatorClient::connect(host, port);
+    std::uint64_t port = 7700;
+    if (separator != std::string::npos &&
+        (!parse_u64(connect.substr(separator + 1U), &port, 65535U) || port == 0U)) {
+      std::fprintf(stderr, "error: '%s' names no port\n", connect.c_str());
+      return 2;
+    }
+    auto connected = CoordinatorClient::connect(host, static_cast<std::uint16_t>(port));
     if (!connected) {
       return report(connected.error());
     }
@@ -259,13 +306,9 @@ int main(int argc, char** argv) {
   }
 
   if (command == "state") {
-    if (rest.size() < 2U) {
-      usage();
-      return 2;
-    }
-    const StateId state = StateId::from_value(parse_u64(rest[1]));
+    const StateId state = StateId::from_value(numbers[0]);
     const StateGeneration generation =
-        rest.size() > 2U ? StateGeneration::from_value(parse_u64(rest[2])) : StateGeneration{};
+        numbers.size() > 1U ? StateGeneration::from_value(numbers[1]) : StateGeneration{};
     if (client) {
       if (generation.valid()) {
         auto record = client->query_state(state, generation);
@@ -288,12 +331,8 @@ int main(int argc, char** argv) {
   }
 
   if (command == "replicas") {
-    if (rest.size() < 3U) {
-      usage();
-      return 2;
-    }
-    const StateId state = StateId::from_value(parse_u64(rest[1]));
-    const StateGeneration generation = StateGeneration::from_value(parse_u64(rest[2]));
+    const StateId state = StateId::from_value(numbers[0]);
+    const StateGeneration generation = StateGeneration::from_value(numbers[1]);
     std::vector<ReplicaRecord> replicas;
     if (client) {
       auto listed = client->list_replicas(state, generation);
@@ -315,11 +354,7 @@ int main(int argc, char** argv) {
   }
 
   if (command == "replica") {
-    if (rest.size() < 2U) {
-      usage();
-      return 2;
-    }
-    const ReplicaId replica = ReplicaId::from_value(parse_u64(rest[1]));
+    const ReplicaId replica = ReplicaId::from_value(numbers[0]);
     auto record = client ? client->query_replica(replica)
                          : offline->fabric().query_replica(replica);
     if (!record) {
@@ -330,13 +365,9 @@ int main(int argc, char** argv) {
   }
 
   if (command == "reuse") {
-    if (rest.size() < 4U) {
-      usage();
-      return 2;
-    }
-    const StateId state = StateId::from_value(parse_u64(rest[1]));
-    const StateGeneration generation = StateGeneration::from_value(parse_u64(rest[2]));
-    const ClusterId cluster = ClusterId::from_value(parse_u64(rest[3]));
+    const StateId state = StateId::from_value(numbers[0]);
+    const StateGeneration generation = StateGeneration::from_value(numbers[1]);
+    const ClusterId cluster = ClusterId::from_value(numbers[2]);
     auto evaluation = client ? client->evaluate_reuse(state, generation, cluster)
                              : offline->fabric().evaluate_reuse(state, generation, cluster);
     if (!evaluation) {
@@ -354,12 +385,8 @@ int main(int argc, char** argv) {
   }
 
   if (command == "reconcile") {
-    if (rest.size() < 3U) {
-      usage();
-      return 2;
-    }
-    const StateId state = StateId::from_value(parse_u64(rest[1]));
-    const StateGeneration generation = StateGeneration::from_value(parse_u64(rest[2]));
+    const StateId state = StateId::from_value(numbers[0]);
+    const StateGeneration generation = StateGeneration::from_value(numbers[1]);
     auto reconciliation = client ? client->reconcile_replica_set(state, generation)
                                  : offline->fabric().reconcile_replica_set(state, generation);
     if (!reconciliation) {
@@ -381,17 +408,13 @@ int main(int argc, char** argv) {
   }
 
   if (command == "plan-replication") {
-    if (rest.size() < 3U) {
-      usage();
-      return 2;
-    }
     if (!client) {
       return report(make_error(ErrorCode::NOT_SUPPORTED,
                                "planning requires a coordinator: use --connect"));
     }
     ReplicationRequest request;
-    request.state_id = StateId::from_value(parse_u64(rest[1]));
-    request.state_generation = StateGeneration::from_value(parse_u64(rest[2]));
+    request.state_id = StateId::from_value(numbers[0]);
+    request.state_generation = StateGeneration::from_value(numbers[1]);
     auto plan = client->plan_replication(request);
     if (!plan) {
       return report(plan.error());
@@ -422,15 +445,11 @@ int main(int argc, char** argv) {
   }
 
   if (command == "operation") {
-    if (rest.size() < 2U) {
-      usage();
-      return 2;
-    }
     if (!client) {
       return report(make_error(ErrorCode::NOT_SUPPORTED,
                                "operation history requires a coordinator: use --connect"));
     }
-    auto record = client->query_operation(OperationId::from_value(parse_u64(rest[1])));
+    auto record = client->query_operation(OperationId::from_value(numbers[0]));
     if (!record) {
       return report(record.error());
     }
@@ -465,8 +484,5 @@ int main(int argc, char** argv) {
     return 0;
   }
 
-  std::fprintf(stderr, "unknown command: %s\n", command.c_str());
-  std::fprintf(stderr, "arguments: %s\n", join(rest, 0).c_str());
-  usage();
   return 2;
 }
